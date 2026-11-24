@@ -13,8 +13,10 @@
 # limitations under the License.
 
 # pyre-strict
+import json
 import logging
 import os
+import time
 from collections.abc import Iterator
 from datetime import timedelta
 from typing import (
@@ -441,15 +443,28 @@ def train_loop(
     metric_log_frequency: int = 1,
     checkpoint_frequency: int = 100,
     start_batch_idx: int = 0,
+    profile_timing: bool = False,
+    timing_output: str = "",
     # lr_scheduler: to-do: Add a scheduler
 ) -> None:
     model.train()
     batch_idx: int = start_batch_idx
     profiler = Profiler(rank, active=10) if output_trace else None
 
+    def _tick() -> float:
+        if profile_timing:
+            torch.cuda.synchronize(device)
+        return time.perf_counter()
+
+    run_start = _tick()
     for epoch in range(num_epochs):
+        phase = dict.fromkeys(("data", "forward", "backward", "optimizer", "other"), 0.0)
+        epoch_steps = 0
+        epoch_start = t_prev = _tick()
         dataloader.sampler.set_epoch(epoch)  # pyre-ignore [16]
         for sample in dataloader:
+            t_data = _tick()
+            phase["data"] += t_data - t_prev
             optimizer.zero_grad()
             sample.to(device)
             (
@@ -463,9 +478,15 @@ def train_loop(
                 sample.uih_features_kjt,
                 sample.candidates_features_kjt,
             )
+            t_fwd = _tick()
+            phase["forward"] += t_fwd - t_data
             # pyre-ignore
             sum(aux_losses.values()).backward()
+            t_bwd = _tick()
+            phase["backward"] += t_bwd - t_fwd
             optimizer.step()
+            t_opt = _tick()
+            phase["optimizer"] += t_opt - t_bwd
             metric_logger.update(
                 mode="train",
                 predictions=mt_target_preds,
@@ -491,13 +512,24 @@ def train_loop(
                     batch_idx=batch_idx,
                 )
             batch_idx += 1
+            epoch_steps += 1
             if output_trace:
                 assert profiler is not None
                 profiler.step()
+            t_prev = _tick()
+            phase["other"] += t_prev - t_opt
             if num_batches is not None and batch_idx >= num_batches:
                 break
+        if profile_timing and rank == 0 and timing_output:
+            row = {"epoch": epoch, "steps": epoch_steps, "train_s": _tick() - epoch_start}
+            row.update({f"{k}_s": v for k, v in phase.items()})
+            with open(timing_output, "a") as f:
+                f.write(json.dumps(row) + "\n")
         if num_batches is not None and batch_idx >= num_batches:
             break
+    if profile_timing and rank == 0 and timing_output:
+        with open(timing_output + ".summary.json", "w") as f:
+            json.dump({"end_to_end_s": _tick() - run_start}, f)
 
 
 @gin.configurable

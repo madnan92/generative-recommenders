@@ -65,6 +65,7 @@ def _main_func(
     dataset_path_prefix: str,
     checkpoint_path: str,
     checkpoint_frequency: int | None,
+    timing_output: str = "",
 ) -> None:
     device = torch.device(f"cuda:{rank}")
     logger.info(f"rank: {rank}, world_size: {world_size}, device: {device}")
@@ -82,6 +83,10 @@ def _main_func(
         )
     if checkpoint_path:
         gin.bind_parameter("save_dmp_checkpoint.path", checkpoint_path)
+    if timing_output:
+        gin.bind_parameter("train_loop.profile_timing", True)
+        gin.bind_parameter("train_loop.timing_output", timing_output)
+        gin.bind_parameter("train_loop.output_trace", False)
     if checkpoint_frequency is not None:
         loop_name = {
             "train": "train_loop",
@@ -196,6 +201,11 @@ def get_args():  # pyre-ignore [3]
         help="prefix containing the preprocessed dataset directory",
     )
     parser.add_argument(
+        "--timing-output",
+        default="",
+        help="JSONL path for per-epoch phase timing (train mode only)",
+    )
+    parser.add_argument(
         "--checkpoint-path",
         default="",
         help="directory in which training checkpoints are saved",
@@ -236,6 +246,7 @@ def main() -> None:
             args.dataset_path_prefix,
             args.checkpoint_path,
             args.checkpoint_frequency,
+            args.timing_output,
         ),
         nprocs=WORLD_SIZE,
         join=True,

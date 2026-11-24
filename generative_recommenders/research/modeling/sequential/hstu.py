@@ -26,6 +26,8 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
+from generative_recommenders.common import HammerKernel
+from generative_recommenders.ops.hstu_attention import hstu_mha
 from generative_recommenders.research.modeling.sequential.embedding_modules import (
     EmbeddingModule,
 )
@@ -159,7 +161,7 @@ def _hstu_attention_maybe_from_cache(
     x_offsets: torch.Tensor,
     all_timestamps: Optional[torch.Tensor],
     invalid_attn_mask: torch.Tensor,
-    rel_attn_bias: RelativeAttentionBiasModule,
+    rel_attn_bias: Optional[RelativeAttentionBiasModule],
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B: int = x_offsets.size(0) - 1
     n: int = invalid_attn_mask.size(-1)
@@ -205,7 +207,7 @@ def _hstu_attention_maybe_from_cache(
         padded_q.view(B, n, num_heads, attention_dim),
         padded_k.view(B, n, num_heads, attention_dim),
     )
-    if all_timestamps is not None:
+    if all_timestamps is not None and rel_attn_bias is not None:
         qk_attn = qk_attn + rel_attn_bias(all_timestamps).unsqueeze(1)
     qk_attn = F.silu(qk_attn) / n
     qk_attn = qk_attn * invalid_attn_mask.unsqueeze(0).unsqueeze(0)
@@ -220,6 +222,58 @@ def _hstu_attention_maybe_from_cache(
         [x_offsets],
     )[0]
     return attn_output, padded_q, padded_k
+
+
+def _pad_last_dim(x: torch.Tensor, to: int) -> torch.Tensor:
+    return x if x.size(-1) == to else F.pad(x, (0, to - x.size(-1)))
+
+
+def _next_pow2(d: int) -> int:
+    return 1 << (d - 1).bit_length()
+
+
+_EINSUM_KERNEL_NAMES = ("pytorch", "einsum")
+
+
+def _resolve_hammer_kernel(attention_kernel: str) -> Optional[HammerKernel]:
+    """None selects the dense einsum path; otherwise a HammerKernel member.
+
+    "pytorch" is the historical name of the einsum path, so the HammerKernel
+    PyTorch reference is spelled "hammer_pytorch".
+    """
+    name = attention_kernel.lower()
+    if name in _EINSUM_KERNEL_NAMES:
+        return None
+    return HammerKernel[name.removeprefix("hammer_").upper()]
+
+
+def _hstu_attention_hammer(
+    kernel: HammerKernel,
+    num_heads: int,
+    attention_dim: int,
+    linear_dim: int,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    x_offsets: torch.Tensor,
+    max_seq_len: int,
+) -> torch.Tensor:
+    """Causal HSTU attention via hstu_mha, silu(qk) / max_seq_len, no relative bias.
+
+    Head dims are zero-padded to a power of two (the Triton kernel does not
+    compile otherwise); zero padding leaves qk and the sliced output unchanged.
+    """
+    dqk, dv = _next_pow2(attention_dim), _next_pow2(linear_dim)
+    out = hstu_mha(
+        max_seq_len=max_seq_len,
+        alpha=1.0,
+        q=_pad_last_dim(q.view(-1, num_heads, attention_dim), dqk),
+        k=_pad_last_dim(k.view(-1, num_heads, attention_dim), dqk),
+        v=_pad_last_dim(v.reshape(-1, num_heads, linear_dim), dv),
+        seq_offsets=x_offsets,
+        kernel=kernel,
+    )
+    return out[..., :linear_dim].reshape(-1, num_heads * linear_dim)
 
 
 class SequentialTransductionUnitJagged(torch.nn.Module):
@@ -238,8 +292,12 @@ class SequentialTransductionUnitJagged(torch.nn.Module):
         concat_ua: bool = False,
         epsilon: float = 1e-6,
         max_length: Optional[int] = None,
+        attention_kernel: str = "pytorch",
     ) -> None:
         super().__init__()
+        self._hammer_kernel: Optional[HammerKernel] = _resolve_hammer_kernel(
+            attention_kernel
+        )
         self._embedding_dim: int = embedding_dim
         self._linear_dim: int = linear_hidden_dim
         self._attention_dim: int = attention_dim
@@ -340,8 +398,24 @@ class SequentialTransductionUnitJagged(torch.nn.Module):
             v = cached_v.index_copy_(dim=0, index=delta_x_offsets[0], source=v)
 
         B: int = x_offsets.size(0) - 1
-        if self._normalization == "rel_bias" or self._normalization == "hstu_rel_bias":
-            assert self._rel_attn_bias is not None
+        if self._hammer_kernel is not None:
+            assert delta_x_offsets is None and self._rel_attn_bias is None, (
+                "HammerKernel attention supports neither the KV cache nor the "
+                "relative attention bias"
+            )
+            attn_output = _hstu_attention_hammer(
+                kernel=self._hammer_kernel,
+                num_heads=self._num_heads,
+                attention_dim=self._attention_dim,
+                linear_dim=self._linear_dim,
+                q=q,
+                k=k,
+                v=v,
+                x_offsets=x_offsets,
+                max_seq_len=n,
+            )
+            padded_q = padded_k = None
+        elif self._normalization == "rel_bias" or self._normalization == "hstu_rel_bias":
             attn_output, padded_q, padded_k = _hstu_attention_maybe_from_cache(
                 num_heads=self._num_heads,
                 attention_dim=self._attention_dim,
@@ -573,6 +647,7 @@ class HSTU(SequentialEncoderWithLearnedSimilarityModule):
         enable_relative_attention_bias: bool = True,
         concat_ua: bool = False,
         verbose: bool = True,
+        attention_kernel: str = "pytorch",
     ) -> None:
         super().__init__(ndp_module=similarity_module)
 
@@ -592,6 +667,7 @@ class HSTU(SequentialEncoderWithLearnedSimilarityModule):
         self._linear_dropout_rate: float = linear_dropout_rate
         self._attn_dropout_rate: float = attn_dropout_rate
         self._enable_relative_attention_bias: bool = enable_relative_attention_bias
+        self._attention_kernel: str = attention_kernel
         self._hstu = HSTUJagged(
             modules=[
                 SequentialTransductionUnitJagged(
@@ -618,6 +694,7 @@ class HSTU(SequentialEncoderWithLearnedSimilarityModule):
                     dropout_ratio=linear_dropout_rate,
                     attn_dropout_ratio=attn_dropout_rate,
                     concat_ua=concat_ua,
+                    attention_kernel=attention_kernel,
                 )
                 for _ in range(num_blocks)
             ],
@@ -667,6 +744,8 @@ class HSTU(SequentialEncoderWithLearnedSimilarityModule):
         )
         if not self._enable_relative_attention_bias:
             debug_str += "-norab"
+        if self._attention_kernel != "pytorch":
+            debug_str += f"-{self._attention_kernel}"
         return debug_str
 
     def generate_user_embeddings(

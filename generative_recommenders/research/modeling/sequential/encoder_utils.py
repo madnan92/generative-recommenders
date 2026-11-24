@@ -87,6 +87,7 @@ def hstu_encoder(
     linear_activation: str = "silu",
     concat_ua: bool = False,
     enable_relative_attention_bias: bool = True,
+    attention_kernel: str = "pytorch",
 ) -> SequentialEncoderWithLearnedSimilarityModule:
     return HSTU(
         embedding_module=embedding_module,
@@ -108,6 +109,7 @@ def hstu_encoder(
         concat_ua=concat_ua,
         enable_relative_attention_bias=enable_relative_attention_bias,
         verbose=verbose,
+        attention_kernel=attention_kernel,
     )
 
 

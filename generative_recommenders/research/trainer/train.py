@@ -14,12 +14,13 @@
 
 # pyre-unsafe
 
+import json
 import logging
 import os
 import random
 import time
 from datetime import date
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import gin
 import torch
@@ -30,7 +31,10 @@ from generative_recommenders.research.data.eval import (
     eval_metrics_v2_from_tensors,
     get_eval_state,
 )
-from generative_recommenders.research.data.reco_dataset import get_reco_dataset
+from generative_recommenders.research.data.reco_dataset import (
+    RecoDataset,
+    get_reco_dataset,
+)
 from generative_recommenders.research.indexing.utils import get_top_k_module
 from generative_recommenders.research.modeling.sequential.autoregressive_losses import (
     BCELoss,
@@ -90,6 +94,88 @@ def get_weighted_loss(
     return weighted_loss
 
 
+def build_model(
+    dataset: RecoDataset,
+    main_module: str,
+    embedding_module_type: str,
+    item_embedding_dim: int,
+    interaction_module_type: str,
+    user_embedding_norm: str,
+    dropout_rate: float,
+    gr_output_length: int,
+) -> Tuple[torch.nn.Module, str]:
+    """Builds the sequential encoder; shared by training and inference."""
+    if embedding_module_type == "local":
+        embedding_module: EmbeddingModule = LocalEmbeddingModule(
+            num_items=dataset.max_item_id,
+            item_embedding_dim=item_embedding_dim,
+        )
+    else:
+        raise ValueError(f"Unknown embedding_module_type {embedding_module_type}")
+
+    interaction_module, interaction_module_debug_str = get_similarity_function(
+        module_type=interaction_module_type,
+        query_embedding_dim=item_embedding_dim,
+        item_embedding_dim=item_embedding_dim,
+    )
+
+    assert user_embedding_norm == "l2_norm" or user_embedding_norm == "layer_norm", (
+        f"Not implemented for {user_embedding_norm}"
+    )
+    output_postproc_module = (
+        L2NormEmbeddingPostprocessor(
+            embedding_dim=item_embedding_dim,
+            eps=1e-6,
+        )
+        if user_embedding_norm == "l2_norm"
+        else LayerNormEmbeddingPostprocessor(
+            embedding_dim=item_embedding_dim,
+            eps=1e-6,
+        )
+    )
+    input_preproc_module = LearnablePositionalEmbeddingInputFeaturesPreprocessor(
+        max_sequence_len=dataset.max_sequence_length + gr_output_length + 1,
+        embedding_dim=item_embedding_dim,
+        dropout_rate=dropout_rate,
+    )
+
+    model = get_sequential_encoder(
+        module_type=main_module,
+        max_sequence_length=dataset.max_sequence_length,
+        max_output_length=gr_output_length + 1,
+        embedding_module=embedding_module,
+        interaction_module=interaction_module,
+        input_preproc_module=input_preproc_module,
+        output_postproc_module=output_postproc_module,
+        verbose=True,
+    )
+    return model, interaction_module_debug_str
+
+
+def build_negatives_sampler(
+    dataset: RecoDataset,
+    model: torch.nn.Module,
+    sampling_strategy: str,
+    item_l2_norm: bool,
+    l2_norm_eps: float,
+) -> torch.nn.Module:
+    if sampling_strategy == "in-batch":
+        return InBatchNegativesSampler(
+            l2_norm=item_l2_norm,
+            l2_norm_eps=l2_norm_eps,
+            dedup_embeddings=True,
+        )
+    if sampling_strategy == "local":
+        return LocalNegativesSampler(
+            num_items=dataset.max_item_id,
+            item_emb=model._embedding_module._item_emb,
+            all_item_ids=dataset.all_item_ids,
+            l2_norm=item_l2_norm,
+            l2_norm_eps=l2_norm_eps,
+        )
+    raise ValueError(f"Unrecognized sampling strategy {sampling_strategy}.")
+
+
 @gin.configurable
 def train_fn(
     rank: int,
@@ -128,6 +214,9 @@ def train_fn(
     l2_norm_eps: float = 1e-6,
     enable_tf32: bool = False,
     random_seed: int = 42,
+    detect_anomaly: bool = True,
+    profile_timing: bool = False,
+    timing_output: str = "",
 ) -> None:
     # to enable more deterministic results.
     random.seed(random_seed)
@@ -162,51 +251,15 @@ def train_fn(
         drop_last=world_size > 1,
     )
 
-    model_debug_str = main_module
-    if embedding_module_type == "local":
-        embedding_module: EmbeddingModule = LocalEmbeddingModule(
-            num_items=dataset.max_item_id,
-            item_embedding_dim=item_embedding_dim,
-        )
-    else:
-        raise ValueError(f"Unknown embedding_module_type {embedding_module_type}")
-    model_debug_str += f"-{embedding_module.debug_str()}"
-
-    interaction_module, interaction_module_debug_str = get_similarity_function(
-        module_type=interaction_module_type,
-        query_embedding_dim=item_embedding_dim,
+    model, interaction_module_debug_str = build_model(
+        dataset=dataset,
+        main_module=main_module,
+        embedding_module_type=embedding_module_type,
         item_embedding_dim=item_embedding_dim,
-    )
-
-    assert user_embedding_norm == "l2_norm" or user_embedding_norm == "layer_norm", (
-        f"Not implemented for {user_embedding_norm}"
-    )
-    output_postproc_module = (
-        L2NormEmbeddingPostprocessor(
-            embedding_dim=item_embedding_dim,
-            eps=1e-6,
-        )
-        if user_embedding_norm == "l2_norm"
-        else LayerNormEmbeddingPostprocessor(
-            embedding_dim=item_embedding_dim,
-            eps=1e-6,
-        )
-    )
-    input_preproc_module = LearnablePositionalEmbeddingInputFeaturesPreprocessor(
-        max_sequence_len=dataset.max_sequence_length + gr_output_length + 1,
-        embedding_dim=item_embedding_dim,
+        interaction_module_type=interaction_module_type,
+        user_embedding_norm=user_embedding_norm,
         dropout_rate=dropout_rate,
-    )
-
-    model = get_sequential_encoder(
-        module_type=main_module,
-        max_sequence_length=dataset.max_sequence_length,
-        max_output_length=gr_output_length + 1,
-        embedding_module=embedding_module,
-        interaction_module=interaction_module,
-        input_preproc_module=input_preproc_module,
-        output_postproc_module=output_postproc_module,
-        verbose=True,
+        gr_output_length=gr_output_length,
     )
     model_debug_str = model.debug_str()
 
@@ -232,26 +285,13 @@ def train_fn(
     else:
         raise ValueError(f"Unrecognized loss module {loss_module}.")
 
-    # sampling
-    if sampling_strategy == "in-batch":
-        negatives_sampler = InBatchNegativesSampler(
-            l2_norm=item_l2_norm,
-            l2_norm_eps=l2_norm_eps,
-            dedup_embeddings=True,
-        )
-        sampling_debug_str = (
-            f"in-batch{f'-l2-eps{l2_norm_eps}' if item_l2_norm else ''}-dedup"
-        )
-    elif sampling_strategy == "local":
-        negatives_sampler = LocalNegativesSampler(
-            num_items=dataset.max_item_id,
-            item_emb=model._embedding_module._item_emb,
-            all_item_ids=dataset.all_item_ids,
-            l2_norm=item_l2_norm,
-            l2_norm_eps=l2_norm_eps,
-        )
-    else:
-        raise ValueError(f"Unrecognized sampling strategy {sampling_strategy}.")
+    negatives_sampler = build_negatives_sampler(
+        dataset=dataset,
+        model=model,
+        sampling_strategy=sampling_strategy,
+        item_l2_norm=item_l2_norm,
+        l2_norm_eps=l2_norm_eps,
+    )
     sampling_debug_str = negatives_sampler.debug_str()
 
     # Creates model and moves it to GPU with id rank
@@ -294,17 +334,32 @@ def train_fn(
         logging.info(f"Rank {rank}: disabling summary writer")
 
     last_training_time = time.time()
-    torch.autograd.set_detect_anomaly(True)
+    torch.autograd.set_detect_anomaly(detect_anomaly)
 
+    def _tick() -> float:
+        if profile_timing:
+            torch.cuda.synchronize(device)
+        return time.perf_counter()
+
+    phase_keys = ("data", "forward", "backward", "optimizer", "eval_in_loop", "other")
+    epoch_phase = dict.fromkeys(phase_keys, 0.0)
+    epoch_steps = 0
+    timing_rows = []
+    run_start = _tick()
     batch_id = 0
     epoch = 0
     for epoch in range(num_epochs):
+        epoch_phase = dict.fromkeys(phase_keys, 0.0)
+        epoch_steps = 0
+        epoch_start = t_prev = _tick()
         if train_data_sampler is not None:
             train_data_sampler.set_epoch(epoch)
         if eval_data_sampler is not None:
             eval_data_sampler.set_epoch(epoch)
         model.train()
         for row in iter(train_data_loader):
+            t_data = _tick()
+            epoch_phase["data"] += t_data - t_prev
             seq_features, target_ids, target_ratings = movielens_seq_features_from_row(
                 row,
                 device=device,
@@ -360,6 +415,9 @@ def train_fn(
                     + f"MRR {_avg(eval_dict['mrr'], world_size):.4f} "  # pyrefly: ignore [bad-index]
                 )
                 model.train()
+                t_eval = _tick()
+                epoch_phase["eval_in_loop"] += t_eval - t_data
+                t_data = t_eval
 
             # TODO: consider separating this out?
             B, N = seq_features.past_ids.shape
@@ -406,13 +464,19 @@ def train_fn(
 
             main_loss = loss.detach().clone()
             loss = get_weighted_loss(loss, aux_losses, weights=loss_weights or {})
+            t_fwd = _tick()
+            epoch_phase["forward"] += t_fwd - t_data
 
             if rank == 0:
                 assert writer is not None
                 writer.add_scalar("losses/ar_loss", loss, batch_id)
                 writer.add_scalar("losses/main_loss", main_loss, batch_id)
 
+            t_log = _tick()
+            epoch_phase["other"] += t_log - t_fwd
             loss.backward()
+            t_bwd = _tick()
+            epoch_phase["backward"] += t_bwd - t_log
 
             # Optional linear warmup.
             if batch_id < num_warmup_steps:
@@ -434,7 +498,12 @@ def train_fn(
                     writer.add_scalar("loss/train", loss, batch_id)
                     writer.add_scalar("lr", lr, batch_id)
 
+            t_opt0 = _tick()
+            epoch_phase["other"] += t_opt0 - t_bwd
             opt.step()
+            t_prev = _tick()
+            epoch_phase["optimizer"] += t_prev - t_opt0
+            epoch_steps += 1
 
             batch_id += 1
 
@@ -443,7 +512,9 @@ def train_fn(
 
         # eval per epoch
         eval_dict_all = None
+        train_epoch_time = _tick() - epoch_start
         eval_start_time = time.time()
+        eval_t0 = _tick()
         model.eval()
         eval_state = get_eval_state(
             model=model.module,
@@ -543,6 +614,31 @@ def train_fn(
             f"NDCG@10 {ndcg_10:.4f}, NDCG@50 {ndcg_50:.4f}, HR@10 {hr_10:.4f}, HR@50 {hr_50:.4f}, MRR {mrr:.4f}"
         )
         last_training_time = time.time()
+        if profile_timing:
+            row_t = {
+                "epoch": epoch,
+                "steps": epoch_steps,
+                "train_s": train_epoch_time,
+                "eval_s": _tick() - eval_t0,
+                **{f"{k}_s": v for k, v in epoch_phase.items()},
+                "ndcg@10": float(ndcg_10),
+                "hr@10": float(hr_10),
+            }
+            timing_rows.append(row_t)
+            if rank == 0 and timing_output:
+                with open(timing_output, "a") as f:
+                    f.write(json.dumps(row_t) + "\n")
+
+    if profile_timing and rank == 0 and timing_output:
+        with open(timing_output + ".summary.json", "w") as f:
+            json.dump(
+                {
+                    "end_to_end_s": _tick() - run_start,
+                    "epochs": len(timing_rows),
+                    "world_size": world_size,
+                },
+                f,
+            )
 
     if rank == 0:
         if writer is not None:
