@@ -260,6 +260,8 @@ def get_hstu_configs(
             )
         ]
     elif "kuairand" in dataset:
+        # Score the same 10 held-out items per user in inference as in training.
+        hstu_config.max_num_candidates_inference = hstu_config.max_num_candidates
         hstu_config.user_embedding_feature_names = [
             "video_id",
             "user_id",

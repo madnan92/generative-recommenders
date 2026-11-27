@@ -37,6 +37,14 @@ def get_args() -> argparse.Namespace:
         required=True,
         help="path to mlperf_log_accuracy.json",
     )
+    parser.add_argument(
+        "--dataset",
+        default="sampled-streaming-100b",
+        help="dataset the log was produced with; names the scored task",
+    )
+    parser.add_argument(
+        "--results-path", help="write the metrics as a JSON document"
+    )
     args = parser.parse_args()
     return args
 
@@ -53,9 +61,10 @@ def main() -> None:
     logger.warning("Parsing loadgen accuracy log...")
     with open(args.path, "r") as f:
         results = json.load(f)
-    hstu_config = get_hstu_configs(dataset="sampled-streaming-100b")
+    hstu_config = get_hstu_configs(dataset=args.dataset)
     metrics = MetricsLogger(
-        multitask_configs=hstu_config.multitask_configs,
+        # main.py logs the predictions of the first task only.
+        multitask_configs=hstu_config.multitask_configs[:1],
         batch_size=1,
         window_size=3000,
         device=torch.device("cpu"),
@@ -77,9 +86,15 @@ def main() -> None:
             labels=mt_target_labels.view(1, -1),
             weights=mt_target_weights.view(1, -1),
             num_candidates=num_candidates,
+            # eval mode: the AUC window covers the whole log
+            mode="eval",
         )
-    for k, v in metrics.compute().items():
+    computed = {k: float(v) for k, v in metrics.compute(mode="eval").items()}
+    for k, v in computed.items():
         logger.warning(f"{k}: {v}")
+    if args.results_path:
+        with open(args.results_path, "w") as f:
+            json.dump(computed, f, indent=2)
 
 
 if __name__ == "__main__":
