@@ -41,6 +41,7 @@ from generative_recommenders.modules.multitask_module import (
 from torch.profiler import profile, profiler, ProfilerActivity  # pyre-ignore [21]
 from torch.utils.tensorboard import SummaryWriter
 from torchrec.metrics.accuracy import AccuracyMetricComputation
+from torchrec.metrics.auc import AUCMetricComputation
 from torchrec.metrics.gauc import GAUCMetricComputation
 from torchrec.metrics.mae import MAEMetricComputation
 from torchrec.metrics.mse import MSEMetricComputation
@@ -144,13 +145,21 @@ class Profiler:
         self._profiler.step()
 
 
+# Large enough to hold every eval example of the public datasets.
+DEFAULT_EVAL_AUC_WINDOW_SIZE = 10_000_000
+
+
 @gin.configurable
 class MetricsLogger:
     """
     Logger for tracking and computing recommendation metrics.
 
-    Supports both classification metrics (NE, Accuracy, GAUC) and regression
-    metrics (MSE, MAE) based on multitask configuration.
+    Supports both classification metrics (NE, logloss, Accuracy, GAUC, AUC) and
+    regression metrics (MSE, MAE) based on multitask configuration.
+
+    AUC is a window-only metric in torchrec: it is computed over the last
+    `window_size` examples in train mode and `eval_auc_window_size` examples in
+    eval mode, so the eval window should cover the whole eval set.
 
     Args:
         multitask_configs: List of task configurations defining metric types.
@@ -159,6 +168,7 @@ class MetricsLogger:
         device: Device to place metric tensors on.
         rank: Process rank for distributed training.
         tensorboard_log_path: Optional path for TensorBoard logging.
+        eval_auc_window_size: Number of examples the eval AUC is computed over.
     """
 
     def __init__(
@@ -169,6 +179,7 @@ class MetricsLogger:
         device: torch.device,
         rank: int,
         tensorboard_log_path: str = "",
+        eval_auc_window_size: int = DEFAULT_EVAL_AUC_WINDOW_SIZE,
     ) -> None:
         self.multitask_configs: List[TaskConfig] = multitask_configs
         all_classification_tasks: List[str] = [
@@ -198,6 +209,7 @@ class MetricsLogger:
                         batch_size=batch_size,
                         n_tasks=len(all_classification_tasks),
                         window_size=window_size,
+                        include_logloss=True,
                     ).to(device)
                 )
                 self.class_metrics[mode].append(
@@ -214,6 +226,18 @@ class MetricsLogger:
                         batch_size=batch_size,
                         n_tasks=len(all_classification_tasks),
                         window_size=window_size,
+                    ).to(device)
+                )
+                # Appended last so checkpoints written before AUC existed still
+                # line up with the metrics that precede it.
+                self.class_metrics[mode].append(
+                    AUCMetricComputation(
+                        my_rank=rank,
+                        batch_size=batch_size,
+                        n_tasks=len(all_classification_tasks),
+                        window_size=(
+                            eval_auc_window_size if mode == "eval" else window_size
+                        ),
                     ).to(device)
                 )
 
@@ -375,6 +399,7 @@ SUPPORTED_DATASETS = [
     "movielens-13b",
     "movielens-18b",
     "kuairand-1k",
+    "kuairand-27k",
     "streaming-400m",
     "streaming-200b",
     "streaming-100b",
@@ -442,6 +467,15 @@ def get_dataset(name: str, new_path_prefix: str = ""):
             {
                 "seq_logs_file": os.path.join(
                     new_path_prefix, "data/KuaiRand-1K/data/processed_seqs.csv"
+                ),
+            },
+        )
+    if name == "kuairand-27k":
+        return (
+            DLRMv3KuaiRandDataset,
+            {
+                "seq_logs_file": os.path.join(
+                    new_path_prefix, "data/KuaiRand-27K/data/processed_seqs.csv"
                 ),
             },
         )

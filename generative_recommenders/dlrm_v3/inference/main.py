@@ -69,6 +69,7 @@ USER_CONF = f"{os.path.dirname(__file__)}/user.conf"
 SUPPORTED_CONFIGS = {
     "debug": "debug.gin",
     "kuairand-1k": "kuairand_1k.gin",
+    "kuairand-27k": "kuairand_27k.gin",
     "movielens-13b": "movielens_13b.gin",
     "streaming-400m": "streaming_400m.gin",
     "sampled-streaming-100b": "streaming_100b.gin",

@@ -29,9 +29,19 @@ log = logging.getLogger("main")
 
 """
 Usage: mkdir -p data/ && python3 preprocess_public_data.py --dataset kuairand-1k
+(or --dataset kuairand-27k)
 """
 
 SUPPORTED_DATASETS = ["kuairand-1k", "kuairand-27k"]
+
+
+SEQ_COLS = [
+    "video_id",
+    "time_ms",
+    "action_weights",
+    "play_time_ms",
+    "duration_ms",
+]
 
 
 def get_feature_merge_weights(dataset: str = "debug") -> Dict[str, int]:
@@ -100,12 +110,18 @@ class DLRMKuaiRandProcessor(DataProcessor):
             self._user_features_file: str = (
                 f"{data_path}{prefix}/data/user_features_27k.csv"
             )
+        # KuaiRand-27K splits each period into parts that both cover the same
+        # users and dates, so a user's rows must be re-sorted by time across files.
+        self._logs_interleave_in_time: bool = prefix == "KuaiRand-27K"
         self._output_file: str = f"{data_path}{prefix}/data/processed_seqs.csv"
         self._event_merge_weight: Dict[str, int] = get_feature_merge_weights(
             prefix.lower()
         )
 
     def download(self) -> None:
+        if all(self.file_exists(f) for f in self._log_files):
+            log.info("Log files already extracted, skipping download")
+            return
         file_path = f"{self._data_path}{self._file_name}"
         if not self.file_exists(file_path):
             log.info(f"Downloading {self._download_url}")
@@ -117,16 +133,38 @@ class DLRMKuaiRandProcessor(DataProcessor):
             os.remove(file_path)
             log.info("Tar file removed")
 
-    def preprocess(self) -> None:
-        self.download()
-        log.info("Preprocessing data...")
-        seq_cols = [
-            "video_id",
-            "time_ms",
-            "action_weights",
-            "play_time_ms",
-            "duration_ms",
-        ]
+    def _user_sequences_sorted_by_time(self) -> pd.DataFrame:
+        """One row per user with time-ordered sequences, over all log files.
+
+        Unlike `_user_sequences_merged_by_file`, this keeps users that are
+        missing from some files and does not assume file order is time order.
+        """
+        events = list(self._event_merge_weight.keys())
+        value_cols = ["video_id", "time_ms", "play_time_ms", "duration_ms"]
+        frames = []
+        for log_file in self._log_files:
+            log.info(f"Processing {log_file}...")
+            log_df = pd.read_csv(log_file, usecols=["user_id"] + value_cols + events)
+            action_weights = np.zeros(len(log_df), dtype=np.int64)
+            for event, weight in self._event_merge_weight.items():
+                action_weights += np.where(log_df[event].to_numpy() == 0, 0, weight)
+            log_df["action_weights"] = action_weights
+            frames.append(log_df[["user_id"] + SEQ_COLS])
+        logs = pd.concat(frames, ignore_index=True)
+        del frames
+        logs = logs.sort_values(["user_id", "time_ms"], kind="stable")
+
+        user_ids = logs["user_id"].to_numpy()
+        starts = np.flatnonzero(np.r_[True, user_ids[1:] != user_ids[:-1]])
+        ends = np.r_[starts[1:], len(user_ids)]
+        sequences = {"user_id": user_ids[starts]}
+        for col in SEQ_COLS:
+            values = logs[col].to_numpy()
+            sequences[col] = [values[b:e].tolist() for b, e in zip(starts, ends)]
+        return pd.DataFrame(sequences)
+
+    def _user_sequences_merged_by_file(self) -> pd.DataFrame:
+        seq_cols = SEQ_COLS
         df = None
         for idx, log_file in enumerate(self._log_files):
             log.info(f"Processing {log_file}...")
@@ -159,6 +197,18 @@ class DLRMKuaiRandProcessor(DataProcessor):
                     )
                     df = df.drop(columns=[col + "_x", col + "_y"])
 
+        # pyrefly: ignore [bad-return]
+        return df
+
+    def preprocess(self) -> None:
+        self.download()
+        log.info("Preprocessing data...")
+        df = (
+            self._user_sequences_sorted_by_time()
+            if self._logs_interleave_in_time
+            else self._user_sequences_merged_by_file()
+        )
+        log.info(f"{len(df)} users")
         # pyrefly: ignore [unsupported-operation]
         max_seq_len = df["video_id"].apply(len).max()
         # pyrefly: ignore [unsupported-operation]

@@ -32,6 +32,11 @@ make_train_test_dataloaders.prefetch_factor = 4
 train_loop.num_epochs = 5
 train_loop.output_trace = True
 train_loop.metric_log_frequency = 10
+# evaluate on the held-out split after every epoch and keep only the best
+# checkpoint (by mean eval accuracy over tasks) instead of saving every N steps
+train_loop.eval_every_epoch = True
+train_loop.checkpoint_on_best_eval = True
+train_loop.checkpoint_metric = "accuracy"
 
 # logger variables
 MetricsLogger.tensorboard_log_path = "/tmp/tensorboard_log_path.log"

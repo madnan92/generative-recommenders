@@ -32,6 +32,36 @@ HSTU_EMBEDDING_DIM = 512  # final DLRMv3 model
 HASH_SIZE = 10_000_000
 HASH_SIZE_1B = 1_000_000_000
 
+# Sequence budget (UIH + candidates) for the target-aware HSTU Ultra stack.
+HSTU_ULTRA_MAX_SEQ_LEN = 1536
+# KuaiRand histories average ~11.9K items, so it trains at the full 16K budget.
+HSTU_ULTRA_KUAIRAND_MAX_SEQ_LEN = 16384
+
+# Rows per KuaiRand embedding table. The dataset hashes ids with `id % rows`,
+# so a table needs more rows than its largest id to avoid collisions.
+# Categorical user features are encoded 1..N by preprocess_public_data.py.
+KUAIRAND_1K_TABLE_SIZES = {
+    "video_id": HASH_SIZE,  # ids 1..4,371,899
+    "user_id": HASH_SIZE,  # ids 0..999
+    "user_active_degree": 8,
+    "follow_user_num_range": 9,
+    "fans_user_num_range": 9,
+    "friend_user_num_range": 8,
+    "register_days_range": 8,
+}
+KUAIRAND_TABLE_SIZES = {
+    "kuairand-1k": KUAIRAND_1K_TABLE_SIZES,
+    "kuairand-27k": {
+        "video_id": 32_038_725,  # ids 0..32,038,724
+        "user_id": 27_285,  # ids 0..27,284
+        "user_active_degree": 10,  # 9 categories
+        "follow_user_num_range": 9,  # 8 categories
+        "fans_user_num_range": 10,  # 9 categories
+        "friend_user_num_range": 8,  # 7 categories
+        "register_days_range": 9,  # 8 categories
+    },
+}
+
 
 def get_hstu_configs(
     dataset: str = "debug",
@@ -387,7 +417,11 @@ def get_hstu_configs(
     if hstu_ultra_stack_name is not None:
         if hstu_ultra_stack_name != "hstu_ultra":
             raise ValueError("The DLRM HSTU path currently supports only 'hstu_ultra'")
-        hstu_config.max_seq_len = 1536
+        hstu_config.max_seq_len = (
+            HSTU_ULTRA_KUAIRAND_MAX_SEQ_LEN
+            if "kuairand" in dataset
+            else HSTU_ULTRA_MAX_SEQ_LEN
+        )
     elif hstu_fp8_addmm_fwd:
         raise ValueError("hstu_fp8_addmm_fwd requires an HSTU Ultra stack")
     return hstu_config
@@ -503,51 +537,52 @@ def get_embedding_table_config(dataset: str = "debug") -> Dict[str, EmbeddingCon
             ),
         }
     elif "kuairand" in dataset:
+        table_sizes = KUAIRAND_TABLE_SIZES.get(dataset, KUAIRAND_1K_TABLE_SIZES)
         return {
             "video_id": EmbeddingConfig(
-                num_embeddings=HASH_SIZE,
+                num_embeddings=table_sizes["video_id"],
                 embedding_dim=HSTU_EMBEDDING_DIM,
                 name="video_id",
                 data_type=DataType.FP16,
                 feature_names=["video_id", "item_video_id"],
             ),
             "user_id": EmbeddingConfig(
-                num_embeddings=HASH_SIZE,
+                num_embeddings=table_sizes["user_id"],
                 embedding_dim=HSTU_EMBEDDING_DIM,
                 name="user_id",
                 data_type=DataType.FP16,
                 feature_names=["user_id"],
             ),
             "user_active_degree": EmbeddingConfig(
-                num_embeddings=8,
+                num_embeddings=table_sizes["user_active_degree"],
                 embedding_dim=HSTU_EMBEDDING_DIM,
                 name="user_active_degree",
                 data_type=DataType.FP16,
                 feature_names=["user_active_degree"],
             ),
             "follow_user_num_range": EmbeddingConfig(
-                num_embeddings=9,
+                num_embeddings=table_sizes["follow_user_num_range"],
                 embedding_dim=HSTU_EMBEDDING_DIM,
                 name="follow_user_num_range",
                 data_type=DataType.FP16,
                 feature_names=["follow_user_num_range"],
             ),
             "fans_user_num_range": EmbeddingConfig(
-                num_embeddings=9,
+                num_embeddings=table_sizes["fans_user_num_range"],
                 embedding_dim=HSTU_EMBEDDING_DIM,
                 name="fans_user_num_range",
                 data_type=DataType.FP16,
                 feature_names=["fans_user_num_range"],
             ),
             "friend_user_num_range": EmbeddingConfig(
-                num_embeddings=8,
+                num_embeddings=table_sizes["friend_user_num_range"],
                 embedding_dim=HSTU_EMBEDDING_DIM,
                 name="friend_user_num_range",
                 data_type=DataType.FP16,
                 feature_names=["friend_user_num_range"],
             ),
             "register_days_range": EmbeddingConfig(
-                num_embeddings=8,
+                num_embeddings=table_sizes["register_days_range"],
                 embedding_dim=HSTU_EMBEDDING_DIM,
                 name="register_days_range",
                 data_type=DataType.FP16,

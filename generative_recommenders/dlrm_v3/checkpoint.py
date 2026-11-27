@@ -21,8 +21,9 @@ including both sparse (embedding) and dense (non-embedding) components.
 """
 
 import gc
+import json
 import os
-from datetime import datetime
+import shutil
 from typing import Any, Dict, Optional, Set
 
 import gin
@@ -94,7 +95,8 @@ def save_dmp_checkpoint(
     rank: int,
     batch_idx: int,
     path: str = "",
-) -> None:
+    name: Optional[str] = None,
+) -> str:
     """
     Save a distributed model checkpoint including sparse and dense components.
 
@@ -108,12 +110,14 @@ def save_dmp_checkpoint(
         rank: The current process rank in distributed training.
         batch_idx: The current batch index (used for checkpoint naming).
         path: Base path for saving the checkpoint. If empty, no checkpoint is saved.
+        name: Checkpoint subdirectory. Defaults to the batch index.
+
+    Returns:
+        The checkpoint directory, or "" if nothing was saved.
     """
     if path == "":
-        return
-    now = datetime.now()
-    formatted_datetime = now.strftime("%Y_%m_%d_%H_%M_%S")
-    path = f"{path}/{batch_idx}"
+        return ""
+    path = f"{path}/{batch_idx if name is None else name}"
     if not os.path.exists(path) and rank == 0:
         os.makedirs(path)
     sparse_path = f"{path}/sparse/"
@@ -159,6 +163,49 @@ def save_dmp_checkpoint(
     )
     torch.distributed.barrier()
     print("checkpoint successfully saved")
+    return path
+
+
+BEST_CHECKPOINT_NAME = "best"
+
+
+def save_best_dmp_checkpoint(
+    model: torch.nn.Module,
+    optimizer: Optimizer,
+    metric_logger: MetricsLogger,
+    rank: int,
+    batch_idx: int,
+    info: Dict[str, Any],
+) -> str:
+    """
+    Replace the single "best" checkpoint under `save_dmp_checkpoint.path`.
+
+    The new checkpoint is written next to the old one and swapped in only once
+    complete, so an interrupted save never destroys the previous best. `info`
+    (epoch, step, eval metrics) is written to `best.json` beside it.
+
+    Returns:
+        The best-checkpoint directory, or "" if no checkpoint path is configured.
+    """
+    staging_name = f"{BEST_CHECKPOINT_NAME}.tmp"
+    staging_dir = save_dmp_checkpoint(
+        model=model,
+        optimizer=optimizer,
+        metric_logger=metric_logger,
+        rank=rank,
+        batch_idx=batch_idx,
+        name=staging_name,
+    )
+    if staging_dir == "":
+        return ""
+    best_dir = staging_dir[: -len(staging_name)] + BEST_CHECKPOINT_NAME
+    if rank == 0:
+        shutil.rmtree(best_dir, ignore_errors=True)
+        os.rename(staging_dir, best_dir)
+        with open(f"{best_dir}.json", "w") as f:
+            json.dump(info, f, indent=2)
+    torch.distributed.barrier()
+    return best_dir
 
 
 @gin.configurable
@@ -217,10 +264,12 @@ def load_nonsparse_checkpoint(
         metric_logger.global_step = non_sparse_state_dict["global_step"]
         class_metric_state_dict = non_sparse_state_dict["class_metrics"]
         regression_metric_state_dict = non_sparse_state_dict["reg_metrics"]
-        for i, m in enumerate(metric_logger.class_metrics["train"]):
-            m.load_state_dict(class_metric_state_dict["train"][i])
-        for i, m in enumerate(metric_logger.class_metrics["eval"]):
-            m.load_state_dict(class_metric_state_dict["eval"][i])
+        # zip, not index: older checkpoints hold fewer classification metrics.
+        for mode in ("train", "eval"):
+            for m, state in zip(
+                metric_logger.class_metrics[mode], class_metric_state_dict[mode]
+            ):
+                m.load_state_dict(state, strict=False)
         for i, m in enumerate(metric_logger.regression_metrics["train"]):
             m.load_state_dict(regression_metric_state_dict["train"][i])
         for i, m in enumerate(metric_logger.regression_metrics["eval"]):

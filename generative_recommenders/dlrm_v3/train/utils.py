@@ -35,7 +35,10 @@ from typing import (
 import gin
 import torch
 import torchrec
-from generative_recommenders.dlrm_v3.checkpoint import save_dmp_checkpoint
+from generative_recommenders.dlrm_v3.checkpoint import (
+    save_best_dmp_checkpoint,
+    save_dmp_checkpoint,
+)
 from generative_recommenders.dlrm_v3.configs import (
     get_embedding_table_config,
     get_hstu_configs,
@@ -429,6 +432,98 @@ def make_train_test_dataloaders(
     return train_dataloader, test_dataloader
 
 
+# Eval metric that decides the best checkpoint -> (logged metric name, higher is better).
+# AUC is window-only in torchrec; the eval window covers the whole eval set.
+CHECKPOINT_METRICS: Dict[str, Tuple[str, bool]] = {
+    "accuracy": ("lifetime_accuracy", True),
+    "auc": ("window_auc", True),
+    "ne": ("lifetime_ne", False),
+    "logloss": ("lifetime_logloss", False),
+}
+
+
+def evaluate(
+    model: torch.nn.Module,
+    dataloader: torch.utils.data.DataLoader,
+    metric_logger: MetricsLogger,
+    device: torch.device,
+    num_batches: Optional[int] = None,
+) -> Dict[str, float]:
+    """Run one pass over `dataloader` and return the eval metrics for that pass.
+
+    Leaves the model in train mode.
+    """
+    model.eval()
+    metric_logger.reset(mode="eval")
+    with torch.no_grad():
+        for batch_idx, sample in enumerate(dataloader):
+            if num_batches is not None and batch_idx >= num_batches:
+                break
+            sample.to(device)
+            _, _, _, mt_target_preds, mt_target_labels, mt_target_weights = (
+                model.forward(
+                    sample.uih_features_kjt,
+                    sample.candidates_features_kjt,
+                )
+            )
+            metric_logger.update(
+                mode="eval",
+                predictions=mt_target_preds,
+                labels=mt_target_labels,
+                weights=mt_target_weights,
+                num_candidates=sample.candidates_features_kjt.lengths().view(
+                    len(sample.candidates_features_kjt.keys()), -1
+                )[0],
+            )
+    metrics = (
+        metric_logger.compute_and_log(mode="eval")
+        if metric_logger.tb_logger is not None
+        else metric_logger.compute(mode="eval")
+    )
+    model.train()
+    return metrics
+
+
+def summarize_eval_metrics(
+    metrics: Dict[str, float],
+    task: Optional[str] = None,
+) -> Dict[str, float]:
+    """Reduce per-task eval metrics to one value per CHECKPOINT_METRICS entry.
+
+    Uses `task` alone when given, otherwise the mean over tasks, skipping
+    non-finite values (rare tasks can have no positives in the eval split).
+    """
+    summary: Dict[str, float] = {}
+    for name, (logged_name, _) in CHECKPOINT_METRICS.items():
+        prefix = f"metric/{logged_name}/"
+        values = torch.tensor(
+            [
+                float(v)
+                for k, v in metrics.items()
+                if k.startswith(prefix) and task in (None, k[len(prefix) :])
+            ],
+            dtype=torch.float64,
+        )
+        values = values[torch.isfinite(values)]
+        summary[name] = values.mean().item() if values.numel() else float("nan")
+    return summary
+
+
+def _mean_across_ranks(value: float, device: torch.device) -> float:
+    """Average a per-rank scalar so every rank takes the same decision."""
+    reduced = torch.tensor([value], dtype=torch.float64, device=device)
+    torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.SUM)
+    return reduced.item() / torch.distributed.get_world_size()
+
+
+def _is_improvement(value: float, best: Optional[float], higher_is_better: bool) -> bool:
+    if value != value:  # NaN never counts as an improvement
+        return False
+    if best is None:
+        return True
+    return value > best if higher_is_better else value < best
+
+
 @gin.configurable
 def train_loop(
     rank: int,
@@ -445,10 +540,35 @@ def train_loop(
     start_batch_idx: int = 0,
     profile_timing: bool = False,
     timing_output: str = "",
+    eval_dataloader: Optional[torch.utils.data.DataLoader] = None,
+    eval_every_epoch: bool = False,
+    num_eval_batches: Optional[int] = None,
+    checkpoint_on_best_eval: bool = False,
+    checkpoint_metric: str = "accuracy",
+    checkpoint_task: Optional[str] = None,
     # lr_scheduler: to-do: Add a scheduler
 ) -> None:
+    """
+    Train for `num_epochs`.
+
+    With `eval_every_epoch`, `eval_dataloader` is evaluated after each epoch.
+    With `checkpoint_on_best_eval` as well, the step-based `checkpoint_frequency`
+    is ignored and a single "best" checkpoint is rewritten whenever
+    `checkpoint_metric` (one of CHECKPOINT_METRICS, for `checkpoint_task` or the
+    mean over tasks) improves on the eval set.
+    """
+    assert checkpoint_metric in CHECKPOINT_METRICS, (
+        f"checkpoint_metric must be one of {sorted(CHECKPOINT_METRICS)}"
+    )
+    assert not checkpoint_on_best_eval or eval_every_epoch, (
+        "checkpoint_on_best_eval requires eval_every_epoch"
+    )
+    assert not eval_every_epoch or eval_dataloader is not None, (
+        "eval_every_epoch requires an eval_dataloader"
+    )
     model.train()
     batch_idx: int = start_batch_idx
+    best_eval_value: Optional[float] = None
     profiler = Profiler(rank, active=10) if output_trace else None
 
     def _tick() -> float:
@@ -496,14 +616,18 @@ def train_loop(
                     len(sample.candidates_features_kjt.keys()), -1
                 )[0],
             )
-            if batch_idx % metric_log_frequency != 0:
+            if batch_idx % metric_log_frequency == 0:
                 metric_logger.compute_and_log(
                     mode="train",
                     additional_logs={
                         "losses": aux_losses,
                     },
                 )
-            if batch_idx % checkpoint_frequency == 0 and batch_idx > 0:
+            if (
+                not checkpoint_on_best_eval
+                and batch_idx % checkpoint_frequency == 0
+                and batch_idx > 0
+            ):
                 save_dmp_checkpoint(
                     model=model,
                     optimizer=optimizer,
@@ -520,9 +644,69 @@ def train_loop(
             phase["other"] += t_prev - t_opt
             if num_batches is not None and batch_idx >= num_batches:
                 break
+        train_s = _tick() - epoch_start
+        eval_row: Dict[str, Any] = {}
+        if eval_every_epoch:
+            assert eval_dataloader is not None
+            eval_start = _tick()
+            eval_summary = {
+                name: _mean_across_ranks(value, device)
+                for name, value in summarize_eval_metrics(
+                    evaluate(
+                        model=model,
+                        dataloader=eval_dataloader,
+                        metric_logger=metric_logger,
+                        device=device,
+                        num_batches=num_eval_batches,
+                    ),
+                    task=checkpoint_task,
+                ).items()
+            }
+            eval_s = _tick() - eval_start
+            eval_value = eval_summary[checkpoint_metric]
+            improved = _is_improvement(
+                eval_value,
+                best_eval_value,
+                higher_is_better=CHECKPOINT_METRICS[checkpoint_metric][1],
+            )
+            if improved:
+                best_eval_value = eval_value
+            saved_to = ""
+            checkpoint_s = 0.0
+            if improved and checkpoint_on_best_eval:
+                checkpoint_start = _tick()
+                saved_to = save_best_dmp_checkpoint(
+                    model=model,
+                    optimizer=optimizer,
+                    metric_logger=metric_logger,
+                    rank=rank,
+                    batch_idx=batch_idx,
+                    info={
+                        "epoch": epoch,
+                        "step": batch_idx,
+                        "checkpoint_metric": checkpoint_metric,
+                        "checkpoint_task": checkpoint_task or "mean over tasks",
+                        "eval": eval_summary,
+                    },
+                )
+                checkpoint_s = _tick() - checkpoint_start
+            logger.info(
+                f"epoch {epoch} eval ({checkpoint_task or 'mean over tasks'}): "
+                f"{eval_summary}; {checkpoint_metric} "
+                f"{'improved' if improved else 'did not improve'}"
+                f"{f', checkpoint saved to {saved_to}' if saved_to else ''}"
+            )
+            eval_row = {
+                "eval_s": eval_s,
+                "checkpoint_s": checkpoint_s,
+                "improved": improved,
+                "checkpoint_saved": bool(saved_to),
+                **{f"eval_{k}": v for k, v in eval_summary.items()},
+            }
         if profile_timing and rank == 0 and timing_output:
-            row = {"epoch": epoch, "steps": epoch_steps, "train_s": _tick() - epoch_start}
+            row = {"epoch": epoch, "steps": epoch_steps, "train_s": train_s}
             row.update({f"{k}_s": v for k, v in phase.items()})
+            row.update(eval_row)
             with open(timing_output, "a") as f:
                 f.write(json.dumps(row) + "\n")
         if num_batches is not None and batch_idx >= num_batches:
@@ -571,7 +755,7 @@ def eval_loop(
                     len(sample.candidates_features_kjt.keys()), -1
                 )[0],
             )
-            if batch_idx % metric_log_frequency != 0:
+            if batch_idx % metric_log_frequency == 0:
                 metric_logger.compute_and_log(mode="eval")
             batch_idx += 1
             if output_trace:

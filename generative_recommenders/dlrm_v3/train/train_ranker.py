@@ -24,6 +24,7 @@ import gin
 import torch
 from generative_recommenders.dlrm_v3.checkpoint import load_dmp_checkpoint
 from generative_recommenders.dlrm_v3.train.utils import (
+    CHECKPOINT_METRICS,
     cleanup,
     eval_loop,
     make_model,
@@ -40,10 +41,17 @@ from torchrec.test_utils import get_free_port
 
 logger: logging.Logger = logging.getLogger(__name__)
 
+BEST_CHECKPOINT_FREQUENCY = "best"
+
+
+def _checkpoint_frequency(value: str) -> int | str:
+    return value if value == BEST_CHECKPOINT_FREQUENCY else int(value)
+
 
 SUPPORTED_CONFIGS = {
     "debug": "debug.gin",
     "kuairand-1k": "kuairand_1k.gin",
+    "kuairand-27k": "kuairand_27k.gin",
     "movielens-1m": "movielens_1m.gin",
     "movielens-20m": "movielens_20m.gin",
     "movielens-13b": "movielens_13b.gin",
@@ -64,7 +72,9 @@ def _main_func(
     hstu_ultra_fp8: bool,
     dataset_path_prefix: str,
     checkpoint_path: str,
-    checkpoint_frequency: int | None,
+    checkpoint_frequency: int | str | None,
+    checkpoint_metric: str | None = None,
+    checkpoint_task: str | None = None,
     timing_output: str = "",
 ) -> None:
     device = torch.device(f"cuda:{rank}")
@@ -87,7 +97,15 @@ def _main_func(
         gin.bind_parameter("train_loop.profile_timing", True)
         gin.bind_parameter("train_loop.timing_output", timing_output)
         gin.bind_parameter("train_loop.output_trace", False)
-    if checkpoint_frequency is not None:
+    if checkpoint_frequency == BEST_CHECKPOINT_FREQUENCY:
+        assert mode == "train", (
+            f"--checkpoint-frequency {BEST_CHECKPOINT_FREQUENCY} needs --mode train"
+        )
+        gin.bind_parameter("train_loop.eval_every_epoch", True)
+        gin.bind_parameter("train_loop.checkpoint_on_best_eval", True)
+    elif checkpoint_frequency is not None:
+        if mode == "train":
+            gin.bind_parameter("train_loop.checkpoint_on_best_eval", False)
         loop_name = {
             "train": "train_loop",
             "train-eval": "train_eval_loop",
@@ -97,6 +115,11 @@ def _main_func(
             gin.bind_parameter(
                 f"{loop_name}.checkpoint_frequency", checkpoint_frequency
             )
+
+    if checkpoint_metric is not None:
+        gin.bind_parameter("train_loop.checkpoint_metric", checkpoint_metric)
+    if checkpoint_task is not None:
+        gin.bind_parameter("train_loop.checkpoint_task", checkpoint_task)
 
     model, model_configs, embedding_table_configs = make_model(
         hstu_ultra_stack_name=("hstu_ultra" if hstu_ultra else None),
@@ -127,6 +150,7 @@ def _main_func(
                 rank=rank,
                 model=model,
                 dataloader=train_dataloader,
+                eval_dataloader=test_dataloader,
                 optimizer=optimizer,
                 metric_logger=metrics,
                 device=device,
@@ -212,8 +236,22 @@ def get_args():  # pyre-ignore [3]
     )
     parser.add_argument(
         "--checkpoint-frequency",
-        type=int,
-        help="save a checkpoint after this many training steps",
+        type=_checkpoint_frequency,
+        help=(
+            "an integer saves a checkpoint after that many training steps; "
+            f"'{BEST_CHECKPOINT_FREQUENCY}' (train mode) evaluates after every "
+            "epoch and keeps one checkpoint, rewritten when --checkpoint-metric "
+            "improves. Defaults to the dataset's gin config"
+        ),
+    )
+    parser.add_argument(
+        "--checkpoint-metric",
+        choices=sorted(CHECKPOINT_METRICS),
+        help="eval metric that decides the best checkpoint (default: gin, accuracy)",
+    )
+    parser.add_argument(
+        "--checkpoint-task",
+        help="task whose eval metric is used; default is the mean over all tasks",
     )
     args, unknown_args = parser.parse_known_args()
     logger.warning(f"unknown_args: {unknown_args}")
@@ -246,6 +284,8 @@ def main() -> None:
             args.dataset_path_prefix,
             args.checkpoint_path,
             args.checkpoint_frequency,
+            args.checkpoint_metric,
+            args.checkpoint_task,
             args.timing_output,
         ),
         nprocs=WORLD_SIZE,
