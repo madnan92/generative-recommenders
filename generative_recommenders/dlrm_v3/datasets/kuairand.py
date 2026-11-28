@@ -100,12 +100,20 @@ class DLRMv3KuaiRandDataset(DLRMv3RandomDataset):
                 candidates_max_seq_len=max_num_candidates,
             )
 
-            video_history_uih = maybe_truncate_seq(video_history_uih, self._max_uih_len)
-            action_weights_uih = maybe_truncate_seq(
-                action_weights_uih, self._max_uih_len
+            # Sequences are in ascending time order: keep the items closest to
+            # the candidates, not the oldest ones.
+            video_history_uih = maybe_truncate_seq(
+                video_history_uih, self._max_uih_len, keep_last=True
             )
-            timestamps_uih = maybe_truncate_seq(timestamps_uih, self._max_uih_len)
-            watch_time_uih = maybe_truncate_seq(watch_time_uih, self._max_uih_len)
+            action_weights_uih = maybe_truncate_seq(
+                action_weights_uih, self._max_uih_len, keep_last=True
+            )
+            timestamps_uih = maybe_truncate_seq(
+                timestamps_uih, self._max_uih_len, keep_last=True
+            )
+            watch_time_uih = maybe_truncate_seq(
+                watch_time_uih, self._max_uih_len, keep_last=True
+            )
 
             uih_seq_len = len(video_history_uih)
             assert uih_seq_len == len(timestamps_uih), (

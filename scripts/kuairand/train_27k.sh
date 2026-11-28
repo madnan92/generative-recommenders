@@ -10,10 +10,10 @@
 # environment overrides:
 #   CHECKPOINT_METRIC  accuracy | auc | ne | logloss   (default auc)
 #   CHECKPOINT_TASK    task name, or empty for the mean over all tasks (default is_click)
+#   NUM_EPOCHS         training epochs (default: train_loop.num_epochs in
+#                      generative_recommenders/dlrm_v3/train/gin/kuairand_27k.gin, 5)
 #   PYTHON             interpreter (default .venv/bin/python)
 #
-# The epoch count is train_loop.num_epochs in
-# generative_recommenders/dlrm_v3/train/gin/kuairand_27k.gin (5).
 # Needs one 80 GB GPU, about 81 GB of host RAM and about 60 GB of free disk.
 set -euo pipefail
 
@@ -47,6 +47,9 @@ ARGS=(
 )
 if [ -n "$CHECKPOINT_TASK" ]; then
   ARGS+=(--checkpoint-task "$CHECKPOINT_TASK")
+fi
+if [ -n "${NUM_EPOCHS:-}" ]; then
+  ARGS+=(--num-epochs "$NUM_EPOCHS")
 fi
 
 echo "log: $LOG"

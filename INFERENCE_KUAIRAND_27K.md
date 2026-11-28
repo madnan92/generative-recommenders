@@ -167,3 +167,70 @@ Changes that made this path work:
 | `generative_recommenders/dlrm_v3/inference/accuracy.py` | Takes `--dataset` and `--results-path`; AUC covers the whole log. It was hardcoded to the streaming dataset. |
 
 `main.py` needed no change. The embedding tables sit on the CPU in this path, so GPU memory is small and the tables are held in host RAM.
+
+## 7. History length of the eval users
+
+Items per user before the 10 scored candidates, counted from `processed_seqs.csv` for the 6,821 eval users (80,733,519 interactions). The model sees at most 16,368 history items: the 16,384 window minus 10 candidates and 6 contextual features.
+
+| Percentile | Full history | What the model sees |
+|---|---|---|
+| min | 90 | 90 |
+| p1 | 594 | 594 |
+| p5 | 1,396 | 1,396 |
+| p10 | 2,192 | 2,192 |
+| p20 | 3,751 | 3,751 |
+| p25 | 4,522 | 4,522 |
+| p30 | 5,294 | 5,294 |
+| p40 | 6,871 | 6,871 |
+| p50 | 8,647 | 8,647 |
+| p60 | 10,690 | 10,690 |
+| p70 | 13,512 | 13,512 |
+| p75 | 15,067 | 15,067 |
+| p80 | 17,225 | 16,368 |
+| p90 | 24,550 | 16,368 |
+| p95 | 32,983 | 16,368 |
+| p99 | 56,370 | 16,368 |
+| p99.9 | 107,655 | 16,368 |
+| max | 227,990 | 16,368 |
+| mean | 11,826 | 9,211 |
+
+1,488 users (21.8%) have more than 16,368 history items and are truncated.
+
+Truncation now keeps the newest items. Each sequence is stored in ascending time order, and `DLRMv3KuaiRandDataset` calls `maybe_truncate_seq(..., keep_last=True)`, so a truncated user is scored from the 16,368 items just before the candidates. Training and both inference paths use the same code.
+
+Before this change the oldest 16,368 items were kept (`y[:max_seq_len]`) while the candidates were still the last 10, so the items in between were dropped. Among the first 300 users in the file, 61 are truncated; for those the median drop was 10,080 items and the median time gap between the last kept item and the first candidate was 11.3 days (maximum 25.5 days). MovieLens and the streaming dataset still keep the oldest items.
+
+The results in sections 3 and 6 come from the checkpoint trained with keep-oldest truncation and were measured before the change. Scoring that checkpoint now feeds it keep-newest inputs, which it was not trained on.
+
+## 8. Keep-oldest against keep-newest truncation
+
+One epoch each (1,279 steps), same config, scored on the same 6,821 held-out users with `infer_kuairand_27k.py`. Run date 2026-11-27.
+
+| Setting | Checkpoint | Result file |
+|---|---|---|
+| Keep oldest | `ckpts/kuairand-27k-ultra-16k-bf16/best` | `logs/kuairand/infer_27k.json` |
+| Keep newest | `ckpts/kuairand-27k-ultra-16k-bf16-newest/best` | `logs/kuairand/infer_27k_newest.json` |
+
+The keep-newest run:
+
+```bash
+NUM_EPOCHS=1 scripts/kuairand/train_27k.sh 0 kuairand-27k-ultra-16k-bf16-newest
+```
+
+| Task | AUC, oldest | AUC, newest | NE, oldest | NE, newest | Logloss, oldest | Logloss, newest |
+|---|---|---|---|---|---|---|
+| is_click | 0.7009 | 0.7034 | 0.9180 | 0.9115 | 0.9114 | 0.9049 |
+| long_view | 0.7034 | 0.7044 | 0.9138 | 0.9110 | 0.8382 | 0.8356 |
+| is_profile_enter | 0.6988 | 0.7184 | 0.9542 | 0.9467 | 0.1672 | 0.1659 |
+| is_forward | 0.6072 | 0.6092 | 1.0235 | 1.0091 | 0.0164 | 0.0162 |
+| is_like | 0.8808 | 0.8814 | 0.7384 | 0.7491 | 0.1204 | 0.1221 |
+| is_comment | 0.7403 | 0.7437 | 0.9485 | 0.9622 | 0.0317 | 0.0321 |
+| is_follow | 0.7555 | 0.7379 | 0.9329 | 0.9590 | 0.0227 | 0.0234 |
+| is_hate | 0.6413 | 0.6101 | 1.0601 | 1.1329 | 0.0035 | 0.0038 |
+
+- **Better on AUC and NE:** `is_click`, `long_view`, `is_profile_enter`, `is_forward`.
+- **Mixed:** `is_like` and `is_comment` gain a little AUC and lose NE.
+- **Worse:** `is_follow` and `is_hate`, both rare labels.
+- **Accuracy** is unchanged to three decimals on every task.
+
+This is one run per setting. Run-to-run variation was not measured, so the 0.0025 AUC gain on `is_click` may be within noise. Only the 21.8% of users with truncated histories see different inputs.

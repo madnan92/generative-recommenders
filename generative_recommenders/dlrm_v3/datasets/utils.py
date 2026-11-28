@@ -86,6 +86,7 @@ def separate_uih_candidates(
 def maybe_truncate_seq(
     y: List[int],
     max_seq_len: int,
+    keep_last: bool = False,
 ) -> List[int]:
     """
     Truncate a sequence if it exceeds the maximum length.
@@ -93,11 +94,12 @@ def maybe_truncate_seq(
     Args:
         y: Input sequence to potentially truncate.
         max_seq_len: Maximum allowed sequence length.
+        keep_last: Keep the last max_seq_len elements instead of the first.
 
     Returns:
         The input sequence, truncated to max_seq_len if necessary.
     """
     y_len = len(y)
     if y_len > max_seq_len:
-        y = y[:max_seq_len]
+        y = y[-max_seq_len:] if keep_last else y[:max_seq_len]
     return y

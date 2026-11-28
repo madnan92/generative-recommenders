@@ -76,6 +76,7 @@ def _main_func(
     checkpoint_metric: str | None = None,
     checkpoint_task: str | None = None,
     timing_output: str = "",
+    num_epochs: int | None = None,
 ) -> None:
     device = torch.device(f"cuda:{rank}")
     logger.info(f"rank: {rank}, world_size: {world_size}, device: {device}")
@@ -120,6 +121,9 @@ def _main_func(
         gin.bind_parameter("train_loop.checkpoint_metric", checkpoint_metric)
     if checkpoint_task is not None:
         gin.bind_parameter("train_loop.checkpoint_task", checkpoint_task)
+    if num_epochs is not None:
+        assert mode == "train", "--num-epochs needs --mode train"
+        gin.bind_parameter("train_loop.num_epochs", num_epochs)
 
     model, model_configs, embedding_table_configs = make_model(
         hstu_ultra_stack_name=("hstu_ultra" if hstu_ultra else None),
@@ -253,6 +257,11 @@ def get_args():  # pyre-ignore [3]
         "--checkpoint-task",
         help="task whose eval metric is used; default is the mean over all tasks",
     )
+    parser.add_argument(
+        "--num-epochs",
+        type=int,
+        help="number of training epochs (train mode; default: gin)",
+    )
     args, unknown_args = parser.parse_known_args()
     logger.warning(f"unknown_args: {unknown_args}")
     return args
@@ -287,6 +296,7 @@ def main() -> None:
             args.checkpoint_metric,
             args.checkpoint_task,
             args.timing_output,
+            args.num_epochs,
         ),
         nprocs=WORLD_SIZE,
         join=True,
