@@ -234,3 +234,56 @@ NUM_EPOCHS=1 scripts/kuairand/train_27k.sh 0 kuairand-27k-ultra-16k-bf16-newest
 - **Accuracy** is unchanged to three decimals on every task.
 
 This is one run per setting. Run-to-run variation was not measured, so the 0.0025 AUC gain on `is_click` may be within noise. Only the 21.8% of users with truncated histories see different inputs.
+
+## 9. Batch layout: no padding
+
+Short histories are not padded, either to 16,384 or to the longest user in the batch. Each batch is one flat tensor holding the real tokens of its 16 users end to end, with a `seq_offsets` vector of 17 entries marking the user boundaries. A user's length is history plus 6 contextual tokens plus 10 candidates, so a user at the cap is exactly 16,384.
+
+Measured at the first attention layer for the first five eval batches, keep-newest checkpoint, `HammerKernel.TRITON`, `bfloat16`. Padding to 16,384 would give 262,144 rows.
+
+| Batch | Layer input | Shortest user | Longest user | Users at the cap | Rows against padded |
+|---|---|---|---|---|---|
+| 0 | (144,579, 512) | 2,311 | 16,384 | 5 | 55% |
+| 1 | (184,099, 512) | 1,462 | 16,384 | 6 | 70% |
+| 2 | (136,748, 512) | 837 | 16,384 | 3 | 52% |
+| 3 | (152,800, 512) | 1,786 | 16,384 | 4 | 58% |
+| 4 | (159,242, 512) | 673 | 16,384 | 3 | 61% |
+
+`max_seq_len` is passed to the kernels as 16,384. It bounds the launch grid and is not a padding target. The pure-PyTorch fallback kernel (`HammerKernel.PYTORCH`) does pad to the batch maximum; neither inference path uses it.
+
+## 10. Tensor shapes inside one HSTU Ultra layer
+
+Recorded by hooking each call inside the layer for the same five batches. `L` is the number of rows in the batch (the sum of the 16 user lengths). All 12 layers of a batch have identical shapes, and only `L` changes between batches. Everything is `bfloat16` unless noted.
+
+| Step | Operation | Input | Output |
+|---|---|---|---|
+| 1 | Input layer norm | `x` (L, 512) | `normed_x` (L, 512); `mean`, `rstd` (L,) float32 |
+| 2 | Projection `addmm` | `normed_x` (L, 512), weight (512, 2048), bias (2048,) | `uvqk` (L, 2048) |
+| 3 | Split `uvqk` into four views | `uvqk` (L, 2048) | `u`, `v`, `q`, `k`, each (L, 512) |
+| 4 | Reshape per head | `q`, `k`, `v` (L, 512) | `q`, `k`, `v` (L, 4, 128) |
+| 5 | SiLU on `u` | `u` (L, 512) | `u` (L, 512) |
+| 6 | Sort users by length | lengths (16,) | `sort_by_length_indices` (16,) int64 |
+| 7 | Causal attention | `q`, `k`, `v` (L, 4, 128), `seq_offsets` (17,), `num_targets` (16,) | `attn` (L, 4, 128), viewed as (L, 512) |
+| 8 | Output layer norm and concat | `attn` (L, 512), `u` (L, 512) | `y` (L, 1536); `mean`, `rstd` (L,) float32 |
+| 9 | Output `addmm` with residual | `y` (L, 1536), weight (1536, 512), `x` (L, 512) | layer output (L, 512) |
+
+Notes on the steps:
+
+- **Step 3:** `q`, `k` and `v` are column slices of `uvqk`, so they are non-contiguous views with a row stride of 2,048 elements. The attention kernel reads them in place through tensor descriptors (`enable_tma=True`). This is the layout the stride fix in commit `4986b64` addresses.
+- **Step 7:** `num_targets` is 10 for every user, `max_attn_len` is 0 (full causal) and `contextual_seq_len` is 0. The attention score matrix is never stored. Scores are computed block by block inside the kernel, per user and per head, over that user's own length.
+- **Step 8:** `y` concatenates three (L, 512) blocks, `u`, `attn`, and `u` times the normed `attn`. Dropout is 0 and `training` is false.
+- **Step 9:** computes `x + y @ W`, so the output has the input's shape and feeds the next layer.
+
+Sizes per batch. The two widest tensors are `uvqk` and `y`. Query-key pairs are counted as the causal triangle of each user, per head; padded to 16,384 that would be 2.15 billion.
+
+| Batch | L | `uvqk` (L, 2048) | `y` (L, 1536) | Query-key pairs per head | Pairs against padded |
+|---|---|---|---|---|---|
+| 0 | 144,579 | 565 MiB | 424 MiB | 0.93 billion | 43% |
+| 1 | 184,099 | 719 MiB | 539 MiB | 1.25 billion | 58% |
+| 2 | 136,748 | 534 MiB | 401 MiB | 0.81 billion | 38% |
+| 3 | 152,800 | 597 MiB | 448 MiB | 0.92 billion | 43% |
+| 4 | 159,242 | 622 MiB | 467 MiB | 1.05 billion | 49% |
+
+- **Linear steps scale with L:** steps 1, 2, 8 and 9 cost 52% to 70% of the padded size.
+- **Attention scales with the sum of squared lengths:** 38% to 58% of the padded cost, lower than the row share because short users cost quadratically less.
+- **Not measured:** time per step and the kernel's autotuned block sizes.
