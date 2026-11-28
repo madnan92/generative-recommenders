@@ -287,3 +287,46 @@ Sizes per batch. The two widest tensors are `uvqk` and `y`. Query-key pairs are 
 - **Linear steps scale with L:** steps 1, 2, 8 and 9 cost 52% to 70% of the padded size.
 - **Attention scales with the sum of squared lengths:** 38% to 58% of the padded cost, lower than the row share because short users cost quadratically less.
 - **Not measured:** time per step and the kernel's autotuned block sizes.
+
+## 11. Inference time against sequence length
+
+A sweep of the request length through `dlrm_v3/inference/main.py`, to show what a long history costs at serving time. Run date 2026-11-27.
+
+Setup:
+
+- **Users:** the 1,488 eval users whose sequence fills the 16,384 window (`data/KuaiRand-27K/data/eval_users_16k.csv`), so every request is exactly the swept length. The newest items are kept.
+- **Model:** the keep-newest checkpoint with its 16,384 window. `--max-seq-len` shortens the requests only.
+- **Load:** LoadGen Server scenario, fixed 40 users/s target, 4,000 queries per run, batch 16. Each run completed 39.3 to 39.4 users/s.
+- **Runs:** 10 per length, each a fresh process. One H100 and 24 pinned cores per length, six lengths running at the same time.
+
+```bash
+scripts/kuairand/seq_len_sweep.py subset      # once: writes data/KuaiRand-27K/eval_16k
+scripts/kuairand/sweep_seq_len_27k.sh         # 60 runs, about 70 minutes on 6 GPUs
+scripts/kuairand/seq_len_sweep.py summarize   # table, summary.json and the plot
+```
+
+Mean ± standard deviation over the 10 runs of each run's mean, in ms:
+
+| Sequence length | LoadGen latency | Model time per batch of 16 | Dense (GPU) | Sparse (CPU embedding lookup) |
+|---|---|---|---|---|
+| 1,024 | 215.0 ± 0.6 | 22.7 ± 0.5 | 16.6 ± 0.4 | 5.9 ± 0.5 |
+| 2,048 | 218.0 ± 1.2 | 25.3 ± 0.8 | 18.9 ± 1.2 | 6.2 ± 0.6 |
+| 4,096 | 248.4 ± 0.3 | 54.7 ± 0.4 | 34.4 ± 0.2 | 16.9 ± 0.3 |
+| 8,192 | 312.0 ± 2.4 | 116.2 ± 2.2 | 88.6 ± 0.9 | 21.5 ± 0.6 |
+| 12,288 | 402.9 ± 1.9 | 195.3 ± 1.7 | 162.6 ± 1.9 | 21.6 ± 0.3 |
+| 16,384 | 532.0 ± 7.9 | 323.1 ± 8.0 | 269.9 ± 3.5 | 28.4 ± 1.4 |
+
+![Dense (GPU) time per batch against sequence length](docs/kuairand_27k_seq_len_dense_time.png)
+
+Reading the numbers:
+
+- **Dense time** goes from 16.6 ms to 269.9 ms, 16 times, for 16 times the length. The growth is not even: 1.1 times from 1,024 to 2,048, 2.6 times from 4,096 to 8,192, and 3.0 times from 8,192 to 16,384. Attention work grows with the square of the length and takes over at long sequences.
+- **Model time** is dense plus sparse plus about 0.2 ms to 25 ms of other per-batch work. At 16,384 one GPU can serve at most about 50 users/s (16 users every 323 ms); at 1,024 it is about 700 users/s.
+- **Sparse time** is the embedding lookup on the CPU, where this benchmark keeps the tables. It grows with the number of tokens, from 5.9 ms to 28.4 ms. The copy of the embeddings to the GPU is counted in dense time.
+- **LoadGen latency** includes the wait for a batch of 16 to fill. At 40 users/s that wait averages about 190 ms per query and is the same at every length, so latency is roughly 190 ms plus model time.
+
+Limits:
+
+1. The 40 users/s target was chosen to stay under the capacity at 16,384. A different target changes the LoadGen latency column and leaves the other three unchanged.
+2. The six lengths ran concurrently on separate GPUs and separate cores but share memory bandwidth, which can affect the sparse column.
+3. Accuracy at the shorter lengths was not measured.

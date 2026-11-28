@@ -18,6 +18,7 @@ mlperf dlrm_v3 inference benchmarking tool.
 """
 
 import argparse
+import copy
 import array
 import json
 import logging
@@ -110,6 +111,11 @@ def get_args():  # pyre-ignore [3]
     parser.add_argument("--batch-size", type=int, help="inference batch size")
     parser.add_argument("--target-qps", type=int, help="LoadGen target QPS")
     parser.add_argument("--num-queries", type=int, help="number of benchmark queries")
+    parser.add_argument(
+        "--max-seq-len",
+        type=int,
+        help="cap each request at this many tokens (default: the model window)",
+    )
     parser.add_argument(
         "--warmup-ratio", type=float, help="fraction of the dataset used for warmup"
     )
@@ -369,6 +375,14 @@ def add_results(
         str(k): v for k, v in zip(percentiles, buckets_dict["total"])
     }
     final_results["qps"] = total_batches / final_results["took"]
+    final_results["timing_s"] = {
+        key: {
+            "mean": float(np.mean([result[key] for result in result_timing])),
+            "p50": buckets_dict[key][0],
+            "p99": buckets_dict[key][4],
+        }
+        for key in buckets_dict
+    }
     final_results["count"] = total_batches
 
     # pyrefly: ignore [bad-assignment]
@@ -642,6 +656,7 @@ def run(  # noqa: C901
     hstu_ultra_stack_name: Optional[str] = None,
     hstu_fp8_addmm_fwd: bool = False,
     results_path: Optional[str] = None,
+    max_seq_len: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Execute the MLPerf DLRMv3 inference benchmark.
@@ -715,8 +730,17 @@ def run(  # noqa: C901
     is_streaming: bool = "streaming" in dataset
     dataset, kwargs = get_dataset(dataset, dataset_path_prefix)
 
+    # The model keeps its trained window; only the requests are shortened.
+    ds_hstu_config = hstu_config
+    if max_seq_len is not None:
+        assert max_seq_len <= hstu_config.max_seq_len, (
+            f"--max-seq-len {max_seq_len} exceeds the model window "
+            f"{hstu_config.max_seq_len}"
+        )
+        ds_hstu_config = copy.copy(hstu_config)
+        ds_hstu_config.max_seq_len = max_seq_len
     ds: Dataset = dataset(
-        hstu_config=hstu_config,
+        hstu_config=ds_hstu_config,
         embedding_config=table_config,
         is_inference=not compute_eval,
         **kwargs,
@@ -866,6 +890,7 @@ def run(  # noqa: C901
     final_results["dataset"] = dataset_name
     final_results["batch_size"] = batchsize
     final_results["target_qps"] = target_qps
+    final_results["max_seq_len"] = ds_hstu_config.max_seq_len
     final_results["hstu_ultra_stack_name"] = hstu_ultra_stack_name
     final_results["hstu_fp8_addmm_fwd"] = hstu_fp8_addmm_fwd
     if int(os.environ.get("WORLD_SIZE", 1)) == 1:
@@ -902,6 +927,7 @@ def main() -> None:
         ("batchsize", args.batch_size),
         ("target_qps", args.target_qps),
         ("num_queries", args.num_queries),
+        ("max_seq_len", args.max_seq_len),
         ("warmup_ratio", args.warmup_ratio),
         ("data_producer_threads", args.data_producer_threads),
     ):
