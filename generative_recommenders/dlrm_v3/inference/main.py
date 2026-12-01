@@ -44,6 +44,7 @@ from generative_recommenders.dlrm_v3.configs import (
     get_hstu_configs,
 )
 from generative_recommenders.dlrm_v3.datasets.dataset import Dataset, Samples
+from generative_recommenders.dlrm_v3.datasets.utils import UIH_SELECTIONS
 from generative_recommenders.dlrm_v3.datasets.synthetic_streaming import (
     DLRMv3SyntheticStreamingDataset,
 )
@@ -54,6 +55,7 @@ from generative_recommenders.dlrm_v3.inference.data_producer import (
 )
 from generative_recommenders.dlrm_v3.inference.inference_modules import set_is_inference
 from generative_recommenders.dlrm_v3.inference.model_family import HSTUModelFamily
+from generative_recommenders.modules.hstu_ultra import set_semi_local_attention
 from generative_recommenders.dlrm_v3.utils import (
     get_dataset,
     profiler_or_nullcontext,
@@ -115,6 +117,19 @@ def get_args():  # pyre-ignore [3]
         "--max-seq-len",
         type=int,
         help="cap each request at this many tokens (default: the model window)",
+    )
+    parser.add_argument(
+        "--uih-selection",
+        choices=UIH_SELECTIONS,
+        help="which history items to keep under --max-seq-len (default: recent)",
+    )
+    parser.add_argument(
+        "--uih-selection-seed", type=int, help="seed for --uih-selection recent_random"
+    )
+    parser.add_argument(
+        "--semi-local-attention",
+        action="store_true",
+        help="serve the checkpoint with the hstu_ultra_semi_local attention mask",
     )
     parser.add_argument(
         "--warmup-ratio", type=float, help="fraction of the dataset used for warmup"
@@ -657,6 +672,9 @@ def run(  # noqa: C901
     hstu_fp8_addmm_fwd: bool = False,
     results_path: Optional[str] = None,
     max_seq_len: Optional[int] = None,
+    uih_selection: str = "recent",
+    uih_selection_seed: int = 0,
+    semi_local_attention: bool = False,
 ) -> Dict[str, Any]:
     """
     Execute the MLPerf DLRMv3 inference benchmark.
@@ -739,6 +757,13 @@ def run(  # noqa: C901
         )
         ds_hstu_config = copy.copy(hstu_config)
         ds_hstu_config.max_seq_len = max_seq_len
+    if uih_selection != "recent":
+        # The selection draws from what the full model window would hold.
+        kwargs.update(
+            uih_selection=uih_selection,
+            uih_source_seq_len=hstu_config.max_seq_len,
+            uih_selection_seed=uih_selection_seed,
+        )
     ds: Dataset = dataset(
         hstu_config=ds_hstu_config,
         embedding_config=table_config,
@@ -756,6 +781,10 @@ def run(  # noqa: C901
             target_duration=settings.min_duration_ms,
         )
     model_family.load(model_path)
+    if semi_local_attention:
+        assert model_family.dense.model is not None, "needs WORLD_SIZE=1"
+        num_layers = set_semi_local_attention(model_family.dense.model)
+        logger.warning(f"semi-local attention on {num_layers} layers")
 
     # warmup
     for autotune_bs in range(batchsize, 0, -1):
@@ -891,6 +920,9 @@ def run(  # noqa: C901
     final_results["batch_size"] = batchsize
     final_results["target_qps"] = target_qps
     final_results["max_seq_len"] = ds_hstu_config.max_seq_len
+    final_results["uih_selection"] = uih_selection
+    final_results["uih_selection_seed"] = uih_selection_seed
+    final_results["semi_local_attention"] = semi_local_attention
     final_results["hstu_ultra_stack_name"] = hstu_ultra_stack_name
     final_results["hstu_fp8_addmm_fwd"] = hstu_fp8_addmm_fwd
     if int(os.environ.get("WORLD_SIZE", 1)) == 1:
@@ -921,6 +953,7 @@ def main() -> None:
             "hstu_ultra" if args.hstu_ultra or args.hstu_ultra_fp8 else None
         ),
         "hstu_fp8_addmm_fwd": args.hstu_ultra_fp8,
+        "semi_local_attention": args.semi_local_attention,
     }
     for name, value in (
         ("scenario_name", args.scenario),
@@ -928,6 +961,8 @@ def main() -> None:
         ("target_qps", args.target_qps),
         ("num_queries", args.num_queries),
         ("max_seq_len", args.max_seq_len),
+        ("uih_selection", args.uih_selection),
+        ("uih_selection_seed", args.uih_selection_seed),
         ("warmup_ratio", args.warmup_ratio),
         ("data_producer_threads", args.data_producer_threads),
     ):

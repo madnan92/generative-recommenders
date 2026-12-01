@@ -27,6 +27,7 @@ from generative_recommenders.ops.hstu_ultra import (
 )
 
 __all__ = [
+    "set_semi_local_attention",
     "HSTUUltraStack",
     "HSTUUltraStackConfig",
     "hstu_ultra_stack_configs",
@@ -118,3 +119,29 @@ class HSTUUltraStack(STUStack):
         for layer in self._stu_layers:
             assert isinstance(layer, STULayer)
             layer.clear_fp8_weight_cache()
+
+
+@torch.jit.unused
+def set_semi_local_attention(
+    module: torch.nn.Module,
+    max_attn_len: int | None = None,
+    full_attn_size: int | None = None,
+) -> int:
+    """Switch every STU layer under `module` to the semi-local attention mask.
+
+    History rows attend to at most `max_attn_len` preceding positions; the
+    trailing `full_attn_size` history rows and the targets keep full causal
+    attention. Defaults come from the `hstu_ultra_semi_local` configuration.
+    The weights are untouched, so this serves a full-attention checkpoint with
+    the semi-local mask. Returns the number of layers changed.
+    """
+    default = hstu_ultra_attention_configs()["hstu_ultra_semi_local"]
+    max_attn_len = default.max_attn_len if max_attn_len is None else max_attn_len
+    full_attn_size = default.full_attn_size if full_attn_size is None else full_attn_size
+    num_layers = 0
+    for layer in module.modules():
+        if isinstance(layer, STULayer):
+            layer._max_attn_len = max_attn_len
+            layer._min_full_attn_seq_len = full_attn_size
+            num_layers += 1
+    return num_layers

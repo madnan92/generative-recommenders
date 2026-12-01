@@ -329,4 +329,8 @@ Limits:
 
 1. The 40 users/s target was chosen to stay under the capacity at 16,384. A different target changes the LoadGen latency column and leaves the other three unchanged.
 2. The six lengths ran concurrently on separate GPUs and separate cores but share memory bandwidth, which can affect the sparse column.
-3. Accuracy at the shorter lengths was not measured.
+3. Accuracy at the shorter lengths was not measured here. Section 12 measures it at 4,096.
+
+## 12. Cutting the history to 4K, and semi-local attention
+
+Moved to [BASELINES_4K_KUAIRAND_27K.md](BASELINES_4K_KUAIRAND_27K.md): three ways of keeping 4K history items and the default semi-local attention mask, each against the full 16K window on inference time, AUC, normalized entropy, accuracy, logloss, HR@K and NDCG@K.

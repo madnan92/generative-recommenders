@@ -16,13 +16,13 @@
 import json
 import time
 from functools import partial
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 import torch
 from generative_recommenders.dlrm_v3.datasets.dataset import DLRMv3RandomDataset
 from generative_recommenders.dlrm_v3.datasets.utils import (
-    maybe_truncate_seq,
+    select_uih_indices,
     separate_uih_candidates,
 )
 from generative_recommenders.modules.dlrm_hstu import DlrmHSTUConfig
@@ -45,9 +45,27 @@ class DLRMv3KuaiRandDataset(DLRMv3RandomDataset):
         embedding_config: Dict[str, Any],
         seq_logs_file: str,
         is_inference: bool,
+        uih_selection: str = "recent",
+        uih_source_seq_len: Optional[int] = None,
+        uih_selection_seed: int = 0,
         **kwargs,
     ) -> None:
+        """
+        Args:
+            uih_selection: How to pick history items when a user has more than
+                the window holds, see `select_uih_indices`.
+            uih_source_seq_len: Window, in tokens, that the selection draws
+                from. Defaults to the whole history.
+            uih_selection_seed: Seed for the "recent_random" selection.
+        """
         super().__init__(hstu_config=hstu_config, is_inference=is_inference)
+        self._uih_selection: str = uih_selection
+        self._uih_selection_seed: int = uih_selection_seed
+        self._uih_source_len: Optional[int] = (
+            None
+            if uih_source_seq_len is None
+            else uih_source_seq_len - (self._max_seq_len - self._max_uih_len)
+        )
         self.seq_logs_frame: pd.DataFrame = pd.read_csv(seq_logs_file, delimiter=",")
         # apply hashing from embedding table config
         for key, table in embedding_config.items():
@@ -83,89 +101,102 @@ class DLRMv3KuaiRandDataset(DLRMv3RandomDataset):
 
     def load_item(self, data, max_num_candidates):
         with torch.profiler.record_function("load_item"):
-            video_history_uih, video_history_candidates = separate_uih_candidates(
-                data.video_id,
-                candidates_max_seq_len=max_num_candidates,
-            )
-            action_weights_uih, action_weights_candidates = separate_uih_candidates(
-                data.action_weights,
-                candidates_max_seq_len=max_num_candidates,
-            )
-            timestamps_uih, _ = separate_uih_candidates(
-                data.time_ms,
-                candidates_max_seq_len=max_num_candidates,
-            )
-            watch_time_uih, watch_time_candidates = separate_uih_candidates(
-                data.play_time_ms,
-                candidates_max_seq_len=max_num_candidates,
+            uih, candidates = self.load_uih(data, max_num_candidates)
+            return (
+                self.build_uih_kjt(data, uih),
+                self.build_candidates_kjt(*candidates, query_time=max(uih[2])),
             )
 
-            # Sequences are in ascending time order: keep the items closest to
-            # the candidates, not the oldest ones.
-            video_history_uih = maybe_truncate_seq(
-                video_history_uih, self._max_uih_len, keep_last=True
-            )
-            action_weights_uih = maybe_truncate_seq(
-                action_weights_uih, self._max_uih_len, keep_last=True
-            )
-            timestamps_uih = maybe_truncate_seq(
-                timestamps_uih, self._max_uih_len, keep_last=True
-            )
-            watch_time_uih = maybe_truncate_seq(
-                watch_time_uih, self._max_uih_len, keep_last=True
-            )
+    def load_uih(
+        self, data, max_num_candidates: int
+    ) -> Tuple[Tuple[List[int], ...], Tuple[List[int], ...]]:
+        """
+        Splits a user's sequence into history and candidates and applies the
+        history selection.
 
-            uih_seq_len = len(video_history_uih)
-            assert uih_seq_len == len(timestamps_uih), (
-                "history len differs from timestamp len."
-            )
-            assert uih_seq_len == len(action_weights_uih), (
-                "history len differs from weights len."
-            )
-            assert uih_seq_len == len(watch_time_uih), (
-                "history len differs from watch time len."
-            )
+        Returns:
+            (video ids, action weights, timestamps, watch times) of the kept
+            history, and (video ids, action weights, watch times) of the
+            candidates.
+        """
+        video_history_uih, video_history_candidates = separate_uih_candidates(
+            data.video_id,
+            candidates_max_seq_len=max_num_candidates,
+        )
+        action_weights_uih, action_weights_candidates = separate_uih_candidates(
+            data.action_weights,
+            candidates_max_seq_len=max_num_candidates,
+        )
+        timestamps_uih, _ = separate_uih_candidates(
+            data.time_ms,
+            candidates_max_seq_len=max_num_candidates,
+        )
+        watch_time_uih, watch_time_candidates = separate_uih_candidates(
+            data.play_time_ms,
+            candidates_max_seq_len=max_num_candidates,
+        )
+        uih_seq_len = len(video_history_uih)
+        assert uih_seq_len == len(timestamps_uih), (
+            "history len differs from timestamp len."
+        )
+        assert uih_seq_len == len(action_weights_uih), (
+            "history len differs from weights len."
+        )
+        assert uih_seq_len == len(watch_time_uih), (
+            "history len differs from watch time len."
+        )
 
-            uih_kjt_values: List[torch.Tensor] = []
-            uih_kjt_lengths: List[torch.Tensor] = []
-            for name, length in self._contextual_feature_to_max_length.items():
-                uih_kjt_values.append(data[name])
-                uih_kjt_lengths.append(length)
+        # Sequences are in ascending time order. The default selection keeps
+        # the items closest to the candidates, not the oldest ones.
+        uih = (video_history_uih, action_weights_uih, timestamps_uih, watch_time_uih)
+        kept = select_uih_indices(
+            length=uih_seq_len,
+            budget=self._max_uih_len,
+            strategy=self._uih_selection,
+            source_len=self._uih_source_len,
+            seed=self._uih_selection_seed + int(data["user_id"]),
+        )
+        if len(kept) < uih_seq_len:
+            uih = tuple([feature[i] for i in kept] for feature in uih)
+        return uih, (
+            video_history_candidates,
+            action_weights_candidates,
+            watch_time_candidates,
+        )
 
-            uih_kjt_values.extend(
-                video_history_uih + timestamps_uih + action_weights_uih + watch_time_uih
-            )
+    def build_uih_kjt(self, data, uih: Tuple[List[int], ...]) -> KeyedJaggedTensor:
+        video_history_uih, action_weights_uih, timestamps_uih, watch_time_uih = uih
+        uih_seq_len = len(video_history_uih)
+        uih_kjt_values: List[int] = []
+        uih_kjt_lengths: List[int] = []
+        for name, length in self._contextual_feature_to_max_length.items():
+            uih_kjt_values.append(data[name])
+            uih_kjt_lengths.append(length)
+        uih_kjt_values.extend(
+            video_history_uih + timestamps_uih + action_weights_uih + watch_time_uih
+        )
+        uih_kjt_lengths.extend(
+            [uih_seq_len]
+            * (len(self._uih_keys) - len(self._contextual_feature_to_max_length))
+        )
+        return KeyedJaggedTensor(
+            keys=self._uih_keys,
+            lengths=torch.tensor(uih_kjt_lengths).long(),
+            values=torch.tensor(uih_kjt_values).long(),
+        )
 
-            uih_kjt_lengths.extend(
-                [
-                    uih_seq_len
-                    for _ in range(
-                        len(self._uih_keys)
-                        - len(self._contextual_feature_to_max_length)
-                    )
-                ]
-            )
-
-            dummy_query_time = max(timestamps_uih)
-            uih_features_kjt = KeyedJaggedTensor(
-                keys=self._uih_keys,
-                lengths=torch.tensor(uih_kjt_lengths).long(),
-                values=torch.tensor(uih_kjt_values).long(),
-            )
-
-            candidates_kjt_lengths = max_num_candidates * torch.ones(
-                len(self._candidates_keys)
-            )
-            candidates_kjt_values = (
-                video_history_candidates
-                + action_weights_candidates
-                + watch_time_candidates
-                + [dummy_query_time] * max_num_candidates
-            )
-            candidates_features_kjt = KeyedJaggedTensor(
-                keys=self._candidates_keys,
-                lengths=torch.tensor(candidates_kjt_lengths).long(),
-                values=torch.tensor(candidates_kjt_values).long(),
-            )
-
-        return uih_features_kjt, candidates_features_kjt
+    def build_candidates_kjt(
+        self,
+        video_ids: List[int],
+        action_weights: List[int],
+        watch_times: List[int],
+        query_time: int,
+    ) -> KeyedJaggedTensor:
+        num_candidates = len(video_ids)
+        return KeyedJaggedTensor(
+            keys=self._candidates_keys,
+            lengths=torch.full((len(self._candidates_keys),), num_candidates).long(),
+            values=torch.tensor(
+                video_ids + action_weights + watch_times + [query_time] * num_candidates
+            ).long(),
+        )

@@ -5,10 +5,18 @@
                                whose sequence fills the 16,384 window
   seq_len_sweep.py summarize   aggregate logs/kuairand/seqlen_sweep into
                                summary.json, summary.md and dense_time.png
+  seq_len_sweep.py negatives   write data/KuaiRand-27K/eval_16k/negatives.npy:
+                               1,000 popularity-sampled videos per eval_16k
+                               user, none from that user's own sequence
+  seq_len_sweep.py summarize-baselines
+                               aggregate logs/kuairand/baselines_4k
+                               (baselines_4k_27k.sh) into summary.json and
+                               summary.md
 """
 
 import argparse
 import json
+import math
 import re
 import statistics
 from pathlib import Path
@@ -43,6 +51,50 @@ def subset() -> None:
                 dst.write(line)
                 kept += 1
     print(f"{kept} users written to {SUBSET}")
+
+
+def _video_ids(line: bytes):
+    import numpy as np
+
+    start = line.index(b'"[') + 2
+    return np.fromstring(line[start : line.index(b']"', start)], dtype=np.int64, sep=",")
+
+
+def negatives(per_user: int = 1000, seed: int = 0, uniform: bool = False) -> None:
+    import numpy as np
+
+    # popularity: interactions per video over the train-split users
+    histories = []
+    with open(DATA, "rb") as src:
+        src.readline()
+        for row, line in enumerate(src):
+            if row >= TRAIN_USERS:
+                break
+            histories.append(_video_ids(line))
+    counts = np.bincount(np.concatenate(histories))
+    del histories
+    if uniform:
+        counts = (counts > 0).astype(np.int64)
+    cdf = np.cumsum(counts)
+    rng = np.random.default_rng(seed)
+    rows = []
+    with open(SUBSET, "rb") as src:
+        src.readline()
+        for line in src:
+            own = _video_ids(line)
+            # oversample, then drop repeats and the user's own items
+            draws = np.searchsorted(cdf, rng.integers(0, cdf[-1], 2 * per_user), "right")
+            _, first = np.unique(draws, return_index=True)
+            draws = draws[np.sort(first)]
+            draws = draws[~np.isin(draws, own)]
+            assert len(draws) >= per_user, "raise the oversampling factor"
+            rows.append(draws[:per_user])
+    out = SUBSET.parents[3] / ("negatives_uniform.npy" if uniform else "negatives.npy")
+    np.save(out, np.stack(rows))
+    print(
+        f"{len(rows)} users x {per_user} negatives from {int((counts > 0).sum()):,} "
+        f"videos written to {out}"
+    )
 
 
 def _read_run(run_dir: Path) -> dict[str, float] | None:
@@ -180,15 +232,172 @@ def summarize(out: Path) -> None:
     print(f"plot: {out / 'dense_time.png'}")
 
 
+BASELINES = [
+    "full_16k",
+    "recent_4k",
+    "recent2k_random2k",
+    "recent2k_oldest2k",
+    "sla_16k",
+]
+ACCURACY_METRICS = ["auc", "ne", "accuracy", "logloss"]
+RANK_METRICS = [f"{m}@{k}" for k in (10, 50, 200) for m in ("hr", "ndcg")]
+
+
+def _mean_std(values: list[float]) -> dict[str, float]:
+    return {
+        "mean": statistics.mean(values),
+        "std": statistics.stdev(values) if len(values) > 1 else 0.0,
+        "n": len(values),
+    }
+
+
+def _rank_metric(name: str, rank: float) -> float:
+    kind, k = name.split("@")
+    if rank > int(k):
+        return 0.0
+    return 1.0 if kind == "hr" else 1.0 / math.log2(rank + 1)
+
+
+def summarize_baselines(out: Path) -> None:
+    summary: dict = {"timing": {}, "accuracy": {}, "ranking": {}}
+    lines: list[str] = []
+
+    # timing: mean and std over runs of each run's mean
+    for name in BASELINES:
+        runs = [r for r in map(_read_run, sorted((out / "timing" / name).glob("run_*"))) if r]
+        if runs:
+            summary["timing"][name] = {
+                key: _mean_std([r[key] for r in runs]) for key in runs[0]
+            }
+    if summary["timing"]:
+        lines += [
+            "Timing, ms, mean ± std over runs:",
+            "",
+            "| Config | Runs | " + " | ".join(label for _, label, _ in METRICS) + " |",
+            "|---|---|" + "---|" * len(METRICS),
+        ]
+        for name, row in summary["timing"].items():
+            lines.append(
+                f"| {name} | {row['dense']['n']} | "
+                + " | ".join(
+                    f"{row[key]['mean'] * 1e3:.1f} ± {row[key]['std'] * 1e3:.1f}"
+                    for key, _, _ in METRICS
+                )
+                + " |"
+            )
+
+    # accuracy: one file per config, or one per seed
+    for name in BASELINES:
+        files = sorted((out / "accuracy").glob(f"{name}.json")) + sorted(
+            (out / "accuracy").glob(f"{name}_seed*.json")
+        )
+        results = [json.loads(f.read_text()) for f in files]
+        if results:
+            summary["accuracy"][name] = {
+                "num_users": results[0]["num_users"],
+                "mean_uih_items": results[0]["mean_uih_items"],
+                "tasks": {
+                    task: {
+                        metric: _mean_std([r["metrics"][task][metric] for r in results])
+                        for metric in results[0]["metrics"][task]
+                    }
+                    for task in results[0]["metrics"]
+                },
+            }
+    if "full_16k" in summary["accuracy"]:
+        full = summary["accuracy"]["full_16k"]["tasks"]["is_click"]
+        lines += [
+            "",
+            "Accuracy, is_click, with the difference to full_16k:",
+            "",
+            "| Config | Seeds | " + " | ".join(ACCURACY_METRICS) + " |",
+            "|---|---|" + "---|" * len(ACCURACY_METRICS),
+        ]
+        for name, row in summary["accuracy"].items():
+            task = row["tasks"]["is_click"]
+            cells = []
+            for metric in ACCURACY_METRICS:
+                cell = f"{task[metric]['mean']:.4f}"
+                if task[metric]["n"] > 1:
+                    cell += f" ± {task[metric]['std']:.4f}"
+                if name != "full_16k":
+                    cell += f" ({task[metric]['mean'] - full[metric]['mean']:+.4f})"
+                cells.append(cell)
+            lines.append(f"| {name} | {task['auc']['n']} | " + " | ".join(cells) + " |")
+
+    # ranking: mean and standard error over users, paired difference to full_16k
+    for negatives_dir in sorted((out / "ranking").glob("*")):
+        results = {
+            name: json.loads((negatives_dir / f"{name}.json").read_text())
+            for name in BASELINES
+            if (negatives_dir / f"{name}.json").exists()
+        }
+        if "full_16k" not in results:
+            continue
+        table: dict = {}
+        for name, result in results.items():
+            assert len(result["ranks"]) == len(results["full_16k"]["ranks"])
+            table[name] = {"num_users": result["num_users"], "mean_rank": result["mean_rank"]}
+            for metric in RANK_METRICS:
+                values = [_rank_metric(metric, r) for r in result["ranks"]]
+                base = [_rank_metric(metric, r) for r in results["full_16k"]["ranks"]]
+                diffs = [v - b for v, b in zip(values, base)]
+                table[name][metric] = {
+                    "mean": statistics.mean(values),
+                    "stderr": statistics.stdev(values) / math.sqrt(len(values)),
+                    "diff": statistics.mean(diffs),
+                    "diff_stderr": statistics.stdev(diffs) / math.sqrt(len(diffs)),
+                }
+        summary["ranking"][negatives_dir.name] = table
+        users = table["full_16k"]["num_users"]
+        lines += [
+            "",
+            f"Ranking, {negatives_dir.name}, {users} users, mean ± standard error "
+            "(paired difference to full_16k ± its standard error):",
+            "",
+            "| Config | Mean rank | " + " | ".join(RANK_METRICS) + " |",
+            "|---|---|" + "---|" * len(RANK_METRICS),
+        ]
+        for name, row in table.items():
+            cells = []
+            for metric in RANK_METRICS:
+                cell = f"{row[metric]['mean']:.4f} ± {row[metric]['stderr']:.4f}"
+                if name != "full_16k":
+                    cell += f" ({row[metric]['diff']:+.4f} ± {row[metric]['diff_stderr']:.4f})"
+                cells.append(cell)
+            lines.append(f"| {name} | {row['mean_rank']:.0f} | " + " | ".join(cells) + " |")
+
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out / "summary.md").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["subset", "summarize"])
-    parser.add_argument("--out", type=Path, default=REPO / "logs/kuairand/seqlen_sweep")
+    parser.add_argument(
+        "command",
+        choices=["subset", "summarize", "negatives", "summarize-baselines"],
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        help="results directory (default: logs/kuairand/seqlen_sweep, or "
+        "logs/kuairand/baselines_4k for summarize-baselines)",
+    )
+    parser.add_argument(
+        "--uniform",
+        action="store_true",
+        help="negatives: sample seen videos uniformly instead of by popularity",
+    )
     args = parser.parse_args()
     if args.command == "subset":
         subset()
+    elif args.command == "negatives":
+        negatives(uniform=args.uniform)
+    elif args.command == "summarize-baselines":
+        summarize_baselines(args.out or REPO / "logs/kuairand/baselines_4k")
     else:
-        summarize(args.out)
+        summarize(args.out or REPO / "logs/kuairand/seqlen_sweep")
 
 
 if __name__ == "__main__":

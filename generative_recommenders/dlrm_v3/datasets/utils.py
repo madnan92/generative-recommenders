@@ -21,7 +21,9 @@ in the DLRMv3 dataset pipeline.
 """
 
 import json
-from typing import List, Tuple
+from typing import List, Optional, Tuple
+
+import numpy as np
 
 
 def json_loads(
@@ -81,6 +83,53 @@ def separate_uih_candidates(
         y_list[:-candidates_max_seq_len],
     )
     return uih, candidates
+
+
+UIH_SELECTIONS = ("recent", "recent_random", "recent_oldest")
+
+
+def select_uih_indices(
+    length: int,
+    budget: int,
+    strategy: str = "recent",
+    source_len: Optional[int] = None,
+    seed: int = 0,
+) -> List[int]:
+    """
+    Pick which history positions to keep when a sequence exceeds the budget.
+
+    The sequence is in ascending time order. Selection is made inside the
+    source window, the newest `source_len` positions (all of them if None),
+    and the result is ascending so the kept items stay in time order.
+
+    Args:
+        length: Length of the full history.
+        budget: Maximum number of positions to keep.
+        strategy: "recent" keeps the newest `budget`. "recent_random" keeps the
+            newest half and a uniform sample of the rest of the window.
+            "recent_oldest" keeps the newest half and the oldest of the window.
+        source_len: Size of the source window.
+        seed: Seed for "recent_random".
+
+    Returns:
+        Ascending list of positions to keep.
+    """
+    assert strategy in UIH_SELECTIONS, f"unknown uih selection {strategy}"
+    start = 0 if source_len is None else max(0, length - source_len)
+    if length - start <= budget:
+        return list(range(start, length))
+    if strategy == "recent":
+        return list(range(length - budget, length))
+    num_recent = budget // 2
+    num_other = budget - num_recent
+    recent_start = length - num_recent
+    if strategy == "recent_oldest":
+        other = list(range(start, start + num_other))
+    else:
+        rng = np.random.default_rng(seed)
+        picked = rng.choice(recent_start - start, size=num_other, replace=False)
+        other = (np.sort(picked) + start).tolist()
+    return other + list(range(recent_start, length))
 
 
 def maybe_truncate_seq(
