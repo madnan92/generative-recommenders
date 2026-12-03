@@ -99,7 +99,7 @@ Request statistics of the accuracy test (`logs/dlrm_v3/request_stats.json`, from
 | Candidates | 2,048 | 2,048 | 2,048 | 2,048 | 2,048 | 2,048 | 2,048 |
 | Tokens per request | 6,679 | 8,092 | 8,768 | 8,766 | 9,435 | 9,970 | 10,807 |
 
-No request is truncated. 42.6% of candidates have a positive label. The 34,994 requests make 307 million item lookups over 32.1 million distinct table rows (item ids are rounded to float32 before lookup; see `MLPERF_DLRMV3_REPRO.md`, section 8.4).
+No request is truncated. 42.6% of candidates have a positive label. The 34,994 requests make 307 million item lookups over 32.1 million distinct table rows (item ids are rounded to float32 before lookup; see `SEQ_LEN_SWEEP_STREAMING_100B.md`, section 4).
 
 ## 5. How the candidates are chosen
 
