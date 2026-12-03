@@ -20,7 +20,7 @@ This module provides inference-specific components for the HSTU model,
 including sparse inference modules and utilities for moving tensors between devices.
 """
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 import torch
 import torchrec
@@ -98,6 +98,7 @@ def get_hstu_model(
     table_device: str = "meta",
     max_hash_size: Optional[int] = None,
     is_dense: bool = False,
+    skip_tables: Optional[Set[str]] = None,
 ) -> DlrmHSTU:
     """
     Create and initialize an HSTU model for inference.
@@ -108,6 +109,8 @@ def get_hstu_model(
         table_device: Device to place embedding tables on ('meta', 'cpu', or 'cuda').
         max_hash_size: Optional maximum hash size to cap embedding table sizes.
         is_dense: If True, creates model for dense-only operations.
+        skip_tables: Embedding tables that are not allocated. The caller
+            replaces them, e.g. with a lookup that reads rows from disk.
 
     Returns:
         Initialized DlrmHSTU model in eval mode.
@@ -129,6 +132,9 @@ def get_hstu_model(
         if isinstance(module, EmbeddingBagCollection) or isinstance(
             module, EmbeddingCollection
         ):
+            for name in skip_tables or ():
+                # same key, so the table order is unchanged
+                module.embeddings[name] = torch.nn.Identity()
             module.to_empty(device=table_device)
             # to_empty leaves parameters uninitialized; fill with small random
             # values so downstream bf16 ops don't produce NaN from
@@ -155,12 +161,14 @@ class HSTUSparseInferenceModule(torch.nn.Module):
         self,
         table_config,
         hstu_config: DlrmHSTUConfig,
+        skip_tables: Optional[Set[str]] = None,
     ) -> None:
         super().__init__()
         self._hstu_model: DlrmHSTU = get_hstu_model(
             table_config,
             hstu_config,
             table_device="cpu",
+            skip_tables=skip_tables,
         )
 
     def forward(

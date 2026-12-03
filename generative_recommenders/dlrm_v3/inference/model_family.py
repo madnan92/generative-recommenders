@@ -24,7 +24,7 @@ import os
 import time
 import uuid
 from threading import Event
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import torch
 import torch.multiprocessing as mp
@@ -40,6 +40,12 @@ from generative_recommenders.dlrm_v3.inference.inference_modules import (
     HSTUSparseInferenceModule,
     move_sparse_output_to_device,
     set_is_inference,
+)
+from generative_recommenders.dlrm_v3.inference.mmap_sparse import (
+    load_table,
+    MmapEmbedding,
+    PackedRowsEmbedding,
+    read_sparse_layout,
 )
 from generative_recommenders.dlrm_v3.utils import Profiler
 from generative_recommenders.modules.dlrm_hstu import (
@@ -71,6 +77,10 @@ class HSTUModelFamily:
         output_trace: Whether to enable profiling trace output.
         sparse_quant: Whether to quantize sparse embeddings.
         compute_eval: Whether to compute evaluation metrics (includes labels).
+        mmap_tables: Embedding tables read from the checkpoint files per lookup
+            instead of being loaded into memory.
+        packed_item_rows: Directory written by scripts/dlrm_v3/pack_item_rows.py;
+            item_id rows found there are read from it. Needs item_id in mmap_tables.
     """
 
     def __init__(
@@ -80,6 +90,8 @@ class HSTUModelFamily:
         output_trace: bool = False,
         sparse_quant: bool = False,
         compute_eval: bool = False,
+        mmap_tables: Optional[Set[str]] = None,
+        packed_item_rows: str = "",
     ) -> None:
         self.hstu_config = hstu_config
         self.table_config = table_config
@@ -87,6 +99,8 @@ class HSTUModelFamily:
             hstu_config=hstu_config,
             table_config=table_config,
             quant=sparse_quant,
+            mmap_tables=mmap_tables,
+            packed_item_rows=packed_item_rows,
         )
 
         assert torch.cuda.is_available(), "CUDA is required for this benchmark."
@@ -232,8 +246,14 @@ class ModelFamilySparseDist:
         hstu_config: DlrmHSTUConfig,
         table_config: Dict[str, EmbeddingConfig],
         quant: bool = False,
+        mmap_tables: Optional[Set[str]] = None,
+        packed_item_rows: str = "",
     ) -> None:
         super(ModelFamilySparseDist, self).__init__()
+        assert not (quant and mmap_tables), "mmap tables cannot be quantized"
+        self.mmap_tables: Set[str] = mmap_tables or set()
+        assert not packed_item_rows or "item_id" in self.mmap_tables
+        self.packed_item_rows: str = packed_item_rows
         self.hstu_config = hstu_config
         self.table_config = table_config
         self.module: Optional[torch.nn.Module] = None
@@ -251,8 +271,12 @@ class ModelFamilySparseDist:
         sparse_arch: HSTUSparseInferenceModule = HSTUSparseInferenceModule(
             table_config=self.table_config,
             hstu_config=self.hstu_config,
+            skip_tables=self.mmap_tables,
         )
-        load_sparse_checkpoint(model=sparse_arch._hstu_model, path=model_path)
+        if self.mmap_tables:
+            self._load_with_mmap_tables(sparse_arch, model_path)
+        else:
+            load_sparse_checkpoint(model=sparse_arch._hstu_model, path=model_path)
         sparse_arch.eval()
         if self.quant:
             self.module = quant.quantize_dynamic(
@@ -279,6 +303,36 @@ class ModelFamilySparseDist:
             )
             self.module = sparse_arch
         logger.warning(f"sparse module is {self.module}")
+
+    def _load_with_mmap_tables(
+        self, sparse_arch: HSTUSparseInferenceModule, model_path: str
+    ) -> None:
+        """Loads small tables into memory; `mmap_tables` are read from disk per lookup."""
+        embeddings = sparse_arch._hstu_model._embedding_collection.embeddings
+        layouts = read_sparse_layout(f"{model_path}/sparse/")
+        assert set(layouts) == set(embeddings.keys()), (
+            f"checkpoint tables {sorted(layouts)} != model tables {sorted(embeddings.keys())}"
+        )
+        for name, layout in layouts.items():
+            config = self.table_config[name]
+            assert (layout.num_rows, layout.num_cols) == (
+                config.num_embeddings,
+                config.embedding_dim,
+            ), f"{name}: checkpoint shape differs from the config"
+            if name in self.mmap_tables:
+                if name == "item_id" and self.packed_item_rows:
+                    embeddings[name] = PackedRowsEmbedding(
+                        layout, self.packed_item_rows
+                    )
+                else:
+                    embeddings[name] = MmapEmbedding(layout)
+                logger.warning(f"sparse table {name}: {layout.num_rows} rows on disk")
+            else:
+                weight = load_table(layout)
+                assert embeddings[name].weight.shape == weight.shape
+                with torch.no_grad():
+                    embeddings[name].weight.copy_(weight)
+                logger.warning(f"sparse table {name}: {layout.num_rows} rows in memory")
 
     def predict(
         self, samples: Samples

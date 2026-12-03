@@ -127,6 +127,18 @@ def get_args():  # pyre-ignore [3]
         "--uih-selection-seed", type=int, help="seed for --uih-selection recent_random"
     )
     parser.add_argument(
+        "--mmap-sparse",
+        action="store_true",
+        help="read item_id embedding rows from the checkpoint files per lookup "
+        "instead of loading the table into memory",
+    )
+    parser.add_argument(
+        "--packed-item-rows",
+        default="",
+        help="directory from scripts/dlrm_v3/pack_item_rows.py; with --mmap-sparse, "
+        "item_id rows found there are read from it",
+    )
+    parser.add_argument(
         "--semi-local-attention",
         action="store_true",
         help="serve the checkpoint with the hstu_ultra_semi_local attention mask",
@@ -675,6 +687,8 @@ def run(  # noqa: C901
     uih_selection: str = "recent",
     uih_selection_seed: int = 0,
     semi_local_attention: bool = False,
+    mmap_sparse: bool = False,
+    packed_item_rows: str = "",
 ) -> Dict[str, Any]:
     """
     Execute the MLPerf DLRMv3 inference benchmark.
@@ -744,6 +758,8 @@ def run(  # noqa: C901
         sparse_quant=sparse_quant,
         output_trace=output_trace,
         compute_eval=compute_eval,
+        mmap_tables={"item_id"} if mmap_sparse else None,
+        packed_item_rows=packed_item_rows,
     )
     is_streaming: bool = "streaming" in dataset
     dataset, kwargs = get_dataset(dataset, dataset_path_prefix)
@@ -923,6 +939,8 @@ def run(  # noqa: C901
     final_results["uih_selection"] = uih_selection
     final_results["uih_selection_seed"] = uih_selection_seed
     final_results["semi_local_attention"] = semi_local_attention
+    final_results["mmap_sparse"] = mmap_sparse
+    final_results["packed_item_rows"] = packed_item_rows
     final_results["hstu_ultra_stack_name"] = hstu_ultra_stack_name
     final_results["hstu_fp8_addmm_fwd"] = hstu_fp8_addmm_fwd
     if int(os.environ.get("WORLD_SIZE", 1)) == 1:
@@ -954,6 +972,8 @@ def main() -> None:
         ),
         "hstu_fp8_addmm_fwd": args.hstu_ultra_fp8,
         "semi_local_attention": args.semi_local_attention,
+        "mmap_sparse": args.mmap_sparse,
+        "packed_item_rows": args.packed_item_rows,
     }
     for name, value in (
         ("scenario_name", args.scenario),

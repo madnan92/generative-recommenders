@@ -331,9 +331,14 @@ class DLRMv3SyntheticStreamingDataset(DLRMv3RandomDataset):
             f"candidates len {len(ids_candidates)} differs from ratings len {len(ratings_candidates)}."
         )
 
-        ids_uih = maybe_truncate_seq(ids_uih, self._max_uih_len)
-        ratings_uih = maybe_truncate_seq(ratings_uih, self._max_uih_len)
-        timestamps_uih = maybe_truncate_seq(timestamps_uih, self._max_uih_len)
+        # History is stored oldest first; keep the newest items when capped.
+        ids_uih = maybe_truncate_seq(ids_uih, self._max_uih_len, keep_last=True)
+        ratings_uih = maybe_truncate_seq(
+            ratings_uih, self._max_uih_len, keep_last=True
+        )
+        timestamps_uih = maybe_truncate_seq(
+            timestamps_uih, self._max_uih_len, keep_last=True
+        )
         ids_candidates = maybe_truncate_seq(ids_candidates, max_num_candidates)
         num_candidates = len(ids_candidates)
         ratings_candidates = maybe_truncate_seq(ratings_candidates, max_num_candidates)
